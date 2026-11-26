@@ -110,3 +110,58 @@ test("Doubao preserves a citation URL when opening it starts a PDF download", as
     assert.equal(result.evidence?.citations, 'present');
   } finally { await page.context().unroute('https://link.wtturl.cn/**'); }
 });
+
+test("Doubao expands nested search groups, collecting each accordion section before opening the next", async () => {
+  await page.setContent(`
+    <article data-testid="receive_message">
+      <div>搜索 1 个关键词，参考 1 篇资料</div>
+      <a data-thinking-box-tool-call href="https://old.example/a">1.旧回答的资料</a>
+    </article>
+    <article data-testid="receive_message">
+      <button onclick="document.querySelector('#tools').hidden = false">工具执行完成</button>
+      <div id="tools" hidden>
+        <button onclick="openSearch('first')"><span>搜索 1 个关键词，参考 3 篇资料</span></button>
+        <div id="first" hidden>
+          <a data-thinking-box-tool-call href="https://one.example/a">1.第一篇</a>
+          <a data-thinking-box-tool-call href="https://two.example/b">2.重复文章</a>
+        </div>
+        <button onclick="openSearch('second')">搜索2个关键词，参考2篇资料</button>
+        <div id="second" hidden>
+          <a data-thinking-box-tool-call href="https://link.wtturl.cn/?target=https%3A%2F%2Ftwo.example%2Fb">1.重复文章</a>
+          <a data-thinking-box-tool-call href="https://three.example/c">2.第三篇</a>
+        </div>
+        <button>工具执行完成</button>
+      </div>
+      <div data-testid="message_text_content">回答正文<a href="https://unrelated.example">一般链接</a></div>
+    </article>
+    <script>
+      function openSearch(id) {
+        for (const panel of document.querySelectorAll('#first, #second')) panel.hidden = true;
+        setTimeout(() => { document.getElementById(id).hidden = false }, 50);
+      }
+    </script>`);
+  const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
+  assert.equal(result.status, "extracted");
+  assert.equal(result.searched, true);
+  assert.deepEqual(result.evidence, { reported: 5, visible: 4, citations: "none" });
+  assert.deepEqual(result.sources.map(({ url, kind, order }) => [url, kind, order]), [
+    ["https://one.example/a", "search", 1],
+    ["https://two.example/b", "search", 2],
+    ["https://three.example/c", "search", 3],
+  ]);
+});
+
+test("Doubao keeps links from readable groups when another group cannot be extracted", async () => {
+  await page.setContent(`
+    <article data-testid="receive_message">
+      <button aria-expanded="true">搜索 1 个关键词，参考 1 篇资料</button>
+      <button>搜索 1 个关键词，参考 1 篇资料</button>
+      <a data-thinking-box-tool-call href="https://source.example/a">1.可读资料</a>
+      <div data-testid="message_text_content">回答正文</div>
+    </article>`);
+  const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
+  assert.equal(result.status, "failed");
+  assert.equal(result.searched, true);
+  assert.deepEqual(result.evidence, { reported: 2, visible: 1, citations: "none" });
+  assert.deepEqual(result.sources.map(source => source.url), ["https://source.example/a"]);
+});

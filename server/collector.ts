@@ -212,6 +212,112 @@ async function configureMode(
   };
 }
 
+const doubaoSearchLabel = /^搜索\s*[\d０-９]+\s*个?关键词\s*[，,、]?\s*参考\s*([\d０-９]+)\s*篇资料$/u;
+const doubaoToolLabel = /^工具执行完成$/;
+const doubaoSearchLinks = "a[data-thinking-box-tool-call]";
+
+function doubaoDestination(href: string) {
+  try {
+    let url = new URL(href);
+    if (url.hostname === "link.wtturl.cn") {
+      const target = url.searchParams.get("target");
+      if (target) url = new URL(target);
+    }
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+async function doubaoSearchGroups(ai: Locator) {
+  const headings = ai.getByText(doubaoSearchLabel).filter({ visible: true });
+  const tools = ai.getByText(doubaoToolLabel).filter({ visible: true });
+  const links = ai.locator(doubaoSearchLinks).filter({ visible: true });
+  const snapshot = () =>
+    headings.or(links).evaluateAll((elements, searchLabel) => {
+      const pattern = new RegExp(searchLabel, "u");
+      const groups: { reported: number; cards: { href: string; title: string; marker: string }[] }[] = [];
+      elements.sort((a, b) =>
+        a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
+      );
+      for (const element of elements) {
+        if (element instanceof HTMLAnchorElement && element.matches("a[data-thinking-box-tool-call]")) {
+          const text = element.innerText.trim();
+          const number = text.match(/^([\d０-９]+)[.．、]\s*/u);
+          groups.at(-1)?.cards.push({
+            href: element.getAttribute("href") ? element.href : "",
+            title: text.slice(number?.[0].length ?? 0),
+            marker: number?.[1]?.normalize("NFKC") ?? "",
+          });
+        } else {
+          const reported = Number(element.textContent?.normalize("NFKC").trim().match(pattern)?.[1]);
+          if (Number.isFinite(reported)) groups.push({ reported, cards: [] });
+        }
+      }
+      return groups;
+    }, doubaoSearchLabel.source);
+
+  let failed = false;
+  if (!(await headings.count()) && (await tools.count())) {
+    try {
+      await tools.first().click({ timeout: 2000 });
+      await headings.first().waitFor({ state: "visible", timeout: 2500 });
+    } catch {
+      // A generic tool may be unrelated to web search. Its hidden contents
+      // cannot establish that no search references exist.
+      failed = true;
+    }
+  }
+
+  const groups = await snapshot();
+  const sources: Source[] = [];
+  let visibleCount = 0;
+  for (const [index, group] of groups.entries()) {
+    if (!group.reported) continue;
+    let cards = (await snapshot())[index]?.cards || [];
+    if (!cards.length) {
+      try {
+        const heading = headings.nth(index);
+        if ((await heading.getAttribute("aria-expanded", { timeout: 2000 })) !== "true")
+          await heading.click({ timeout: 2000 });
+        const deadline = Date.now() + 2500;
+        do {
+          cards = (await snapshot())[index]?.cards || [];
+          if (cards.length >= group.reported) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        } while (Date.now() < deadline);
+      } catch {
+        failed = true;
+      }
+    }
+    visibleCount += cards.length;
+    if (!cards.length || cards.length > group.reported) failed = true;
+    for (const [position, card] of cards.entries()) {
+      const url = doubaoDestination(card.href);
+      // Each search group numbers its own list. The heading can report more
+      // consulted material than the website actually exposes as links.
+      if (card.marker !== String(position + 1) || !url || !card.title) failed = true;
+      if (!url || !card.title || sources.some(source => source.url === url)) continue;
+      sources.push({
+        kind: "search",
+        url,
+        title: card.title,
+        marker: card.marker || undefined,
+        site: new URL(url).hostname,
+        snippet: "",
+        order: sources.length + 1,
+      });
+    }
+  }
+  return {
+    sources,
+    reported: groups.reduce((sum, group) => sum + group.reported, 0),
+    visibleCount,
+    groupCount: groups.length,
+    failed,
+  };
+}
+
 /** Only links in the current answer or explicitly opened source panel are eligible. */
 export async function extractSources(
   page: Page,
@@ -306,43 +412,9 @@ export async function extractSources(
     };
   }
   if (p === "doubao") {
-    const ai = page.locator('[data-testid="receive_message"]').last();
-    const trigger = ai.getByText(/^搜索 .*参考 \d+ 篇资料$/);
-    if (!(await visible(trigger))) {
-      const chips = await answer.locator('span[class*="container-sWvQla"]').count();
-      return {
-        sources: [],
-        status: chips ? "failed" : "none",
-        searched: null,
-        evidence: { reported: 0, visible: 0, citations: chips ? "unresolved" : "none" },
-      };
-    }
-    const expected = Number(
-      (await trigger.innerText()).match(/参考 (\d+) 篇/)?.[1] || 0,
-    );
-    if (!(await visible(ai.locator("a[data-thinking-box-tool-call]"))))
-      await trigger.click();
-    await ai
-      .locator("a[data-thinking-box-tool-call]")
-      .first()
-      .waitFor({ state: "visible", timeout: 7000 });
-    const cards = await ai
-      .locator("a[data-thinking-box-tool-call]")
-      .evaluateAll((els) =>
-        els.map((el, i) => ({
-          url: (el as HTMLAnchorElement).href,
-          title: ((el as HTMLElement).innerText || "").replace(/^\d+\.\s*/, ""),
-          snippet: "",
-          marker: (el as HTMLElement).innerText.match(/^(\d+)\./)?.[1] || "",
-        })),
-      );
-    for (const c of cards)
-      sources.push({
-        ...c,
-        site: new URL(c.url).hostname,
-        kind: "search",
-        order: sources.length + 1,
-      });
+    const ai = answer.locator('xpath=ancestor::*[@data-testid="receive_message"][1]');
+    const search = await doubaoSearchGroups(ai);
+    sources.push(...search.sources);
     // Inline Doubao source chips have no URL attributes. Their popovers are inspected separately.
     const chips = answer.locator('span[class*="container-sWvQla"]');
     let unresolved = false;
@@ -380,14 +452,8 @@ export async function extractSources(
           url = popup.url();
         }
         if (popup && !popup.isClosed()) await popup.close().catch(() => {});
-        const parsed = new URL(url);
-        if (
-          parsed.hostname === "link.wtturl.cn" &&
-          parsed.searchParams.get("target")
-        )
-          url = parsed.searchParams.get("target")!;
-        if (!/^https?:/.test(url)) throw new Error("来源链接未公开");
-        const card = cards.find((c) => c.url === url);
+        url = doubaoDestination(url);
+        if (!url) throw new Error("来源链接未公开");
         const passage = await chips.nth(i).locator("..").innerText();
         if (!sources.some((s) => s.kind === "citation" && s.url === url))
           sources.push({
@@ -395,7 +461,7 @@ export async function extractSources(
             title,
             site,
             snippet: "",
-            marker: card?.marker,
+            marker: search.groupCount === 1 ? search.sources.find(source => source.url === url)?.marker : undefined,
             kind: "citation",
             order: sources.filter((s) => s.kind === "citation").length + 1,
             passage,
@@ -406,11 +472,13 @@ export async function extractSources(
     }
     return {
       sources,
-      // The headline reports consulted material, while the expanded list can expose
-      // fewer links. Preserve both counts; validate the entire visible numbered list.
-      status: cards.length > 0 && cards.length <= expected && cards.every((c, i) => c.marker === String(i + 1) && !!c.url && !!c.title) && !unresolved ? "extracted" : "failed",
-      searched: true,
-      evidence: { reported: expected, visible: cards.length, citations: unresolved ? "unresolved" : (await chips.count()) ? "present" : "none" },
+      status: search.failed || unresolved ? "failed" : sources.length ? "extracted" : "none",
+      searched: search.groupCount || sources.length || unresolved ? true : null,
+      evidence: {
+        reported: search.reported,
+        visible: search.visibleCount,
+        citations: unresolved ? "unresolved" : sources.some(source => source.kind === "citation") ? "present" : "none",
+      },
     };
   }
   const addLinks = async (scope: Locator, kind: Source["kind"]) => {
