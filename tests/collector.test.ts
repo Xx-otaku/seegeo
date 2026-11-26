@@ -1,7 +1,8 @@
 import { before, after, test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Browser, type Page } from "playwright";
-import { extractSources, isComplete } from "../server/collector.js";
+import { extractSources, isComplete, readArchivedDoubaoSources } from "../server/collector.js";
+import type { Task } from "../server/types.js";
 let browser: Browser, page: Page;
 before(async () => {
   browser = await chromium.launch({
@@ -89,7 +90,8 @@ test("Doubao stores the complete visible list and distinguishes reported total f
   await page.setContent(`<div data-testid="receive_message"><div>搜索 2 个关键词，参考 3 篇资料</div><div data-testid="message_text_content">回答正文没有引用。</div><a data-thinking-box-tool-call href="https://one.example/a">1.第一篇</a><a data-thinking-box-tool-call href="https://two.example/b">2.第二篇</a></div>`);
   const result = await extractSources(page, "doubao", page.locator('[data-testid="message_text_content"]'));
   assert.equal(result.status, "extracted");
-  assert.deepEqual(result.evidence, { reported: 3, visible: 2, citations: "none" });
+  assert.equal(result.evidence?.reported, 3);
+  assert.equal(result.evidence?.visible, 2);
   assert.equal(result.sources.length, 2);
 });
 
@@ -118,20 +120,25 @@ test("Doubao expands nested search groups, collecting each accordion section bef
       <a data-thinking-box-tool-call href="https://old.example/a">1.旧回答的资料</a>
     </article>
     <article data-testid="receive_message">
+      <button onclick="document.querySelector('#duration').hidden = false">共用时 18 秒</button>
+      <section id="duration" hidden>
       <button onclick="document.querySelector('#tools').hidden = false">工具执行完成</button>
       <div id="tools" hidden>
         <button onclick="openSearch('first')"><span>搜索 1 个关键词，参考 3 篇资料</span></button>
         <div id="first" hidden>
+          <div>“外墙推荐”</div>
           <a data-thinking-box-tool-call href="https://one.example/a">1.第一篇</a>
           <a data-thinking-box-tool-call href="https://two.example/b">2.重复文章</a>
         </div>
         <button onclick="openSearch('second')">搜索2个关键词，参考2篇资料</button>
         <div id="second" hidden>
+          <div>“品牌报价”</div><div>“施工门店”</div>
           <a data-thinking-box-tool-call href="https://link.wtturl.cn/?target=https%3A%2F%2Ftwo.example%2Fb">1.重复文章</a>
-          <a data-thinking-box-tool-call href="https://three.example/c">2.第三篇</a>
+          <a href="https://three.example/c">2.第三篇</a>
         </div>
         <button>工具执行完成</button>
       </div>
+      </section>
       <div data-testid="message_text_content">回答正文<a href="https://unrelated.example">一般链接</a></div>
     </article>
     <script>
@@ -143,7 +150,8 @@ test("Doubao expands nested search groups, collecting each accordion section bef
   const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
   assert.equal(result.status, "extracted");
   assert.equal(result.searched, true);
-  assert.deepEqual(result.evidence, { reported: 5, visible: 4, citations: "none" });
+  assert.deepEqual(result.evidence?.groups?.map(g => [g.reported, g.visible, g.resolved]), [[3, 2, 2], [2, 2, 2]]);
+  assert.deepEqual(result.sources[1].searchMatches?.map(m => m.keywords), [["外墙推荐"], ["品牌报价", "施工门店"]]);
   assert.deepEqual(result.sources.map(({ url, kind, order }) => [url, kind, order]), [
     ["https://one.example/a", "search", 1],
     ["https://two.example/b", "search", 2],
@@ -162,6 +170,72 @@ test("Doubao keeps links from readable groups when another group cannot be extra
   const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
   assert.equal(result.status, "failed");
   assert.equal(result.searched, true);
-  assert.deepEqual(result.evidence, { reported: 2, visible: 1, citations: "none" });
+  assert.equal(result.evidence?.visible, 1);
+  assert.match(result.evidence?.groups?.[0].issue || "", /未展示/);
   assert.deepEqual(result.sources.map(source => source.url), ["https://source.example/a"]);
+});
+
+test("Doubao counts all ten entries across two already expanded keywords", async () => {
+  const group = (keyword: string, count: number) => `
+    <button aria-expanded="true">搜索 1 个关键词，参考 ${count} 篇资料</button>
+    <p>“${keyword}”</p>
+    ${Array.from({ length: count }, (_, index) =>
+      `<a href="https://example.com/${keyword}/${index}">${index + 1}.资料 ${index + 1}</a>`).join("")}`;
+  await page.setContent(`<article data-testid="receive_message">
+    <button aria-expanded="true">共用时 18 秒</button>
+    <button aria-expanded="true">工具执行完成</button>
+    ${group("本地厂家", 6)}${group("门店报价", 4)}
+    <div data-testid="message_text_content">回答 <a href="https://unrelated.example">1.其他链接</a></div>
+  </article>`);
+  const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
+  assert.equal(result.status, "extracted");
+  assert.equal(result.sources.length, 10);
+  assert.deepEqual(result.evidence?.groups?.map(g => [g.keywords[0], g.resolved]), [["本地厂家", 6], ["门店报价", 4]]);
+});
+
+test("Doubao marks unconfirmed source visibility separately from a confirmed empty search", async () => {
+  await page.setContent('<div data-testid="receive_message"><div data-testid="message_text_content">回答</div></div>');
+  const read = () => extractSources(page, "doubao", page.getByTestId("message_text_content"));
+  const unknown = await read();
+  assert.equal(unknown.status, "failed");
+  assert.match(unknown.evidence?.issue || "", /未确认是否有来源/);
+  await page.setContent('<div data-testid="receive_message"><div>搜索 1 个关键词，参考 0 篇资料</div><div data-testid="message_text_content">回答</div></div>');
+  assert.equal((await read()).status, "none");
+});
+
+test("archived Doubao repair matches the reply to its own question before reading sources", async () => {
+  const url = "https://www.doubao.com/chat/replay-fixture";
+  const human = (text: string) => `<div data-message-role="user"><div data-testid="message_text_content">${text}</div></div>`;
+  const reply = (site: string) => `<div data-testid="receive_message">
+    <div>搜索 1 个关键词，参考 1 篇资料</div>
+    <a data-thinking-box-tool-call href="https://${site}/article">1.资料</a>
+    <div data-testid="message_text_content">相同的回答文字</div>
+  </div>`;
+  await page.route(url, route => route.fulfill({
+    contentType: "text/html; charset=utf-8",
+    body: `<div data-testid="message-list">${human("原问题")}${reply("right.example")}${human("其他问题")}${reply("wrong.example")}</div>`,
+  }));
+  try {
+    await page.goto(url);
+    const task = { answer: "相同的回答文字", question_text: "原问题", conversation_url: url } as Task;
+    const result = await readArchivedDoubaoSources(page, task);
+    assert.deepEqual(result.sources.map(source => source.url), ["https://right.example/article"]);
+    await assert.rejects(readArchivedDoubaoSources(page, { ...task, conversation_url: url + "-different" }), /未能打开/);
+  } finally {
+    await page.unroute(url);
+  }
+});
+
+test("Doubao preserves the keyword and missing entry when a displayed link cannot be read", async () => {
+  await page.setContent(`<article data-testid="receive_message">
+    <div>搜索 1 个关键词，参考 3 篇资料</div><p>“外墙报价”</p>
+    <a href="https://source.example/known">1.已有链接</a>
+    <button data-thinking-box-tool-call onclick="location.href='https://source.example/clicked'">2.点击后可读</button>
+    <button data-thinking-box-tool-call>3.只有标题</button>
+    <div data-testid="message_text_content">回答</div>
+  </article>`);
+  const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
+  assert.equal(result.status, "failed");
+  assert.deepEqual(result.sources.map(source => source.url), ["https://source.example/known", "https://source.example/clicked"]);
+  assert.deepEqual(result.evidence?.groups?.[0].missing, [{ position: 3, title: "只有标题", keywords: ["外墙报价"] }]);
 });

@@ -18,6 +18,22 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 export type SourceStatus = "extracted" | "none" | "failed";
+export interface SearchGroupEvidence {
+  group: number;
+  keywords: string[];
+  reported: number;
+  visible: number;
+  resolved: number;
+  missing: { position: number; title: string; keywords?: string[] }[];
+  issue?: string;
+}
+export interface SourceEvidence {
+  reported: number;
+  visible: number;
+  citations: "none" | "present" | "unresolved";
+  groups?: SearchGroupEvidence[];
+  issue?: string;
+}
 export interface Source {
   kind: "citation" | "search";
   url: string;
@@ -27,6 +43,7 @@ export interface Source {
   snippet: string;
   marker?: string;
   passage?: string;
+  searchMatches?: { group: number; keywords: string[]; position: number; title: string }[];
 }
 export interface Capture {
   answer: string;
@@ -38,7 +55,7 @@ export interface Capture {
     search: "enabled" | "auto";
     thinking: false;
     searchTriggered: boolean | null;
-    sourceEvidence?: { reported: number; visible: number; citations: "none" | "present" | "unresolved" };
+    sourceEvidence?: SourceEvidence;
   };
   conversationUrl: string;
   startedAt: string;
