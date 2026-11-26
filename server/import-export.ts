@@ -92,21 +92,27 @@ export function sourcesCSV(tasks: Task[]) {
       "摘要",
       "引用编号",
       "对应正文",
+      "搜索关键词",
+      "搜索组",
+      "组内序号",
     ],
     ...tasks.flatMap((t) =>
-      t.sources.map((s) => [
+      t.sources.flatMap((s) => (s.searchMatches?.length ? s.searchMatches : [undefined]).map(match => [
         t.id,
         t.question_text,
         t.platform,
         s.kind,
         s.order,
-        s.title,
+        match?.title ?? s.title,
         s.url,
         s.site,
         s.snippet,
         s.marker,
         s.passage,
-      ]),
+        match?.keywords.join(" / "),
+        match?.group,
+        match?.position,
+      ])),
     ),
   ]);
 }

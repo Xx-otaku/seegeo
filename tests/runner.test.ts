@@ -532,3 +532,42 @@ test("一键重采的重复请求只创建一个批次", async () => {
   assert.equal(store.tasks({batchId:result.batchId})[0].status,'succeeded');
   await runner.stop();store.close();
 });
+
+test("只补抓来源保留原回答和时间，并拒绝重复操作或写入无法核对的会话", async () => {
+  const entered = defer();
+  const release = defer();
+  let readable = true;
+  const { store, runner, batch } = setup(async (_p, _platform, question) => capture(question), undefined, 1, {
+    readArchivedSources: async () => {
+      entered.resolve();
+      await release.promise;
+      if (!readable) throw new Error("无法在原会话中核对这条已保存的回答");
+      return {
+        status: "extracted",
+        searched: true,
+        sources: [{ kind: "search", url: "https://example.com/a", site: "example.com", title: "资料", order: 1, snippet: "" }],
+      };
+    },
+  });
+  try {
+    await runner.work();
+    await until(() => !!store.batch(batch)?.finished_at);
+    const original = store.tasks()[0];
+    const repair = runner.repairSources(original.id);
+    await entered.promise;
+    await assert.rejects(runner.repairSources(original.id), /正在进行/);
+    release.resolve();
+    assert.deepEqual(await repair, { status: "extracted", count: 1 });
+    const updated = store.task(original.id)!;
+    for (const key of ["answer", "answer_html", "started_at", "finished_at", "batch_id", "conversation_url"] as const)
+      assert.equal(updated[key], original[key]);
+    assert.equal(updated.sources[0].url, "https://example.com/a");
+    readable = false;
+    await assert.rejects(runner.repairSources(original.id), /无法在原会话中核对/);
+    assert.deepEqual(store.task(original.id), updated);
+  } finally {
+    release.resolve();
+    await runner.stop();
+    store.close();
+  }
+});

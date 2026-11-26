@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Page } from "playwright";
 import { Store } from "./store.js";
 import { BrowserPool, platformUrls } from "./browser.js";
-import { collect, recoverExisting } from "./collector.js";
+import { collect, readArchivedDoubaoSources, recoverExisting } from "./collector.js";
 import {
   CollectorError,
   platformIds,
@@ -23,6 +23,7 @@ const submitted = (t: Task) =>
 type Dependencies = {
   collect?: typeof collect;
   recover?: typeof recoverExisting;
+  readArchivedSources?: typeof readArchivedDoubaoSources;
   delayMs?: number;
   diagnostics?: boolean;
   pauseGraceMs?: number;
@@ -43,6 +44,7 @@ export class Runner {
   private awake: ChildProcess | null = null;
   private interval: ReturnType<typeof setInterval> | null = null;
   private stopping = false;
+  private sourceRepairPending = false;
   constructor(
     public store: Store,
     public browsers = new BrowserPool(),
@@ -735,6 +737,57 @@ export class Runner {
         this.busy = false;
       }
     });
+  }
+  async repairSources(id: number) {
+    if (this.sourceRepairPending) throw new Error("已有来源补抓正在进行");
+    this.sourceRepairPending = true;
+    try {
+      return await this.serial(async () => {
+        this.assertIdle();
+        const task = this.store.task(id);
+        if (task?.platform !== "doubao" || !task.conversation_url || !task.answer?.trim() ||
+            !["succeeded", "partial"].includes(task.status))
+          throw new Error("这条记录没有可补抓的豆包原会话和已保存回答");
+        this.assertUrl(task.platform, task.conversation_url);
+        this.busy = true;
+        const attempt = this.store.beginAttempt(id, "source_repair");
+        try {
+          const page = await this.browsers.page(task.platform);
+          await page.goto(task.conversation_url, { waitUntil: "domcontentloaded", timeout: 30000 });
+          const result = await (this.deps.readArchivedSources || readArchivedDoubaoSources)(page, task);
+          if (!this.store.task(id)) throw new Error("采集记录已移除");
+          if (result.status === "none" && task.sources.length)
+            throw new Error("原会话未能重新确认已有信源，已保留原记录");
+          const unique = new Map(result.sources.map(source => [JSON.stringify([source.kind, source.url]), source]));
+          const incomplete = result.status === "failed";
+          if (incomplete) {
+            for (const source of task.sources) {
+              const key = JSON.stringify([source.kind, source.url]);
+              if (!unique.has(key)) unique.set(key, source);
+            }
+          }
+          const mode = task.mode || { search: "auto" as const, thinking: false as const, searchTriggered: null };
+          this.store.transaction(() => {
+            this.store.patchTask(id, {
+              sources: [...unique.values()],
+              source_status: result.status,
+              status: incomplete ? "partial" : "succeeded",
+              mode: { ...mode, searchTriggered: result.searched ?? mode.searchTriggered, sourceEvidence: result.evidence },
+              error: incomplete ? "回答已保留，部分来源仍待核对" : null,
+            });
+            this.store.endAttempt(attempt, incomplete ? "partial" : "completed", this.store.task(id)!);
+          });
+          return { status: result.status, count: result.sources.length };
+        } catch (e) {
+          this.store.endAttempt(attempt, "failed", task, String(e));
+          throw e;
+        } finally {
+          this.busy = false;
+        }
+      });
+    } finally {
+      this.sourceRepairPending = false;
+    }
   }
   controls() {
     const b = this.store.activeBatch();

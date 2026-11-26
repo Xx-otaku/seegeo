@@ -371,6 +371,9 @@ app.post<{ Params: { id: string } }>("/api/tasks/:id/recover", async (req) => {
   await runner.recoverTask(id(req.params.id));
   return { ok: true };
 });
+app.post<{ Params: { id: string } }>("/api/tasks/:id/repair-sources", (req) =>
+  runner.repairSources(id(req.params.id)),
+);
 app.post<{ Params: { id: string } }>("/api/tasks/:id/open", async (req) => {
   await runner.openConversation(id(req.params.id));
   return { ok: true };

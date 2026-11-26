@@ -49,6 +49,7 @@ import {
   type Task,
   type Schedule,
   type Source,
+  type SourceEvidence,
 } from "../server/types";
 
 type Q = Question & {
@@ -1238,8 +1239,32 @@ function Sources({
 }: {
   sources: Source[];
   status: string | null;
-  evidence?: { reported: number; visible: number; citations: "none" | "present" | "unresolved" };
+  evidence?: SourceEvidence;
 }) {
+  const groups = evidence?.groups || [];
+  const renderLinks = (list: Source[]) => (
+    <ol>
+      {list.map((source, index) => (
+        <li key={index}>
+          <span className="source-marker">{source.marker || source.order}</span>
+          <div>
+            <a href={/^https?:/.test(source.url) ? source.url : "#"} target="_blank" rel="noreferrer">
+              {source.title}
+              <ExternalLink size={12} />
+            </a>
+            <small>{source.site}</small>
+            {source.snippet && <p>{source.snippet}</p>}
+            {source.passage && (
+              <details className="passage">
+                <summary>对应正文</summary>
+                <p>{source.passage}</p>
+              </details>
+            )}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
   return (
     <div className="sources">
       <h3>引用与来源</h3>
@@ -1249,7 +1274,8 @@ function Sources({
       {evidence && evidence.reported !== evidence.visible && (
         <p className="muted">平台显示参考了 {evidence.reported} 篇资料，展开列表展示 {evidence.visible} 条；仅保存平台展示的链接。</p>
       )}
-      {status === "failed" && (
+      {evidence?.issue && <p className="warning-text">{evidence.issue}</p>}
+      {status === "failed" && !evidence?.issue && (
         <p className="warning-text">
           来源提取未完成，以下内容可能不完整，请核对原会话。
         </p>
@@ -1259,40 +1285,46 @@ function Sources({
       )}
       {!status && <p className="muted">尚未完成来源采集。</p>}
       {(["citation", "search"] as const).map((kind) => {
-        const list = sources.filter((s) => s.kind === kind);
-        return list.length ? (
+        const list = sources.filter(source => source.kind === kind);
+        const searchGroups = kind === "search" ? groups : [];
+        if (!list.length && !searchGroups.length) return null;
+        const ungrouped = searchGroups.length ? list.filter(source => !source.searchMatches?.length) : list;
+        return (
           <details key={kind} open={kind === "citation"}>
             <summary>
               {kind === "citation" ? "正文实际引用" : "平台检索参考列表"}
               <span>{list.length}</span>
             </summary>
-            <ol>
-              {list.map((s, i) => (
-                <li key={i}>
-                  <span className="source-marker">{s.marker || s.order}</span>
-                  <div>
-                    <a
-                      href={/^https?:/.test(s.url) ? s.url : "#"}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {s.title}
-                      <ExternalLink size={12} />
-                    </a>
-                    <small>{s.site}</small>
-                    {s.snippet && <p>{s.snippet}</p>}
-                    {s.passage && (
-                      <details className="passage">
-                        <summary>对应正文</summary>
-                        <p>{s.passage}</p>
-                      </details>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ol>
+            {searchGroups.map(group => {
+              const entries = list.flatMap(source => (source.searchMatches || [])
+                .filter(match => match.group === group.group)
+                .map(match => ({ source: { ...source, title: match.title, marker: String(match.position) }, match })));
+              const keywordLists = new Map<string, Source[]>();
+              for (const { source, match } of entries) {
+                const key = match.keywords.join(" / ");
+                const items = keywordLists.get(key) || [];
+                items.push(source);
+                keywordLists.set(key, items);
+              }
+              return (
+                <details className="passage" key={group.group} open={!!group.issue || !!group.missing.length}>
+                  <summary>{group.keywords.join(" / ") || `搜索组 ${group.group}`} · 已取链接 {group.resolved}/{group.visible} 条 · 平台报告 {group.reported} 篇</summary>
+                  {group.issue && <p className="warning-text">{group.issue}</p>}
+                  {[...keywordLists].map(([keywords, items]) => (
+                    <div key={keywords}>
+                      {keywordLists.size > 1 && keywords && <p>{keywords}</p>}
+                      {renderLinks(items.sort((a, b) => Number(a.marker) - Number(b.marker)))}
+                    </div>
+                  ))}
+                  {group.missing.length > 0 && <ul className="warning-text">
+                    {group.missing.map((item, index) => <li key={index}>{item.keywords?.length ? item.keywords.join(" / ") + " · " : ""}第 {item.position} 条 · {item.title || "未取得标题"} · 未取得网址</li>)}
+                  </ul>}
+                </details>
+              );
+            })}
+            {ungrouped.length > 0 && renderLinks(ungrouped)}
           </details>
-        ) : null;
+        );
       })}
     </div>
   );
@@ -1346,6 +1378,19 @@ function Answer({ task, act }: { task: Task | undefined; act: Act }) {
             }
           >
             查看原会话 <ExternalLink size={13} />
+          </button>
+        )}
+        {task.platform === "doubao" && task.conversation_url && task.answer &&
+          ["succeeded", "partial"].includes(task.status) && (
+          <button
+            className="text-button"
+            disabled={busy || !!state?.busy || !!retryReason}
+            title={retryReason || undefined}
+            onClick={() => void act(async () => {
+              await api(`/tasks/${task.id}/repair-sources`, {});
+            }, "已更新原会话来源，请查看下方核对结果")}
+          >
+            只补抓来源
           </button>
         )}
         {[
