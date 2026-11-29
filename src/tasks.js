@@ -1,3 +1,4 @@
+import {versionLink} from "./versions.js";
 import {api,el,button,bar,table,empty,select,field,message,time,status} from "./core.js";
 let batchFilter = "", taskFilter = "", planLibrary = "", page = 0;
 const pageSize = 30;
@@ -56,8 +57,9 @@ export async function tasks(root,refresh) {
     el("section",{},bar(el("h2",{},"批次"),button("刷新",refresh),button("一键重采异常",async () => {
       const r=await run("/tasks/repair"); message(`已排队 ${r.count} 条异常任务`);
     },"primary")),
-    batches.length ? table(["批次","问题库","原定","实际开始","进度","状态","操作"],batches.map(b => [
-      "#"+b.id,b.library_name || "历史批次",time(b.scheduled_at),time(b.actual_at),`${b.done} / ${b.total}`,status(b.control_state),
+    batches.length ? table(["批次","问题库","版本 / 选题","原定","实际开始","进度","状态","操作"],batches.map(b => [
+      "#"+b.id,b.library_name || "历史批次",
+      b.version_id ? versionLink(b.version_id,`v${b.library_version} · ${b.selected_count}/${b.version_total} 题`,b.id) : "历史未记录",time(b.scheduled_at),time(b.actual_at),`${b.done} / ${b.total}`,status(b.control_state),
       bar((controls[b.control_state] ?? []).map(([label,action])=>button(label,async () => {
         if(action === "cancel" && !confirm("取消这轮采集？")) return;
         await run(`/batches/${b.id}/${action}`);

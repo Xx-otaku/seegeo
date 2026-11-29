@@ -70,6 +70,19 @@ export function link(url,text) {
   return document.createTextNode(text || "URL 缺失");
 }
 export function capture(r) {
+  const env = r.environment;
+  const net = env?.network;
+  const searched = r.searchTriggered ?? r.mode?.searchTriggered;
+  const lookup = net?.status === "recorded" ? (net.ip ?? "—") : net?.status === "disabled" ? "未开启" : "查询失败";
+  const environmentRows = env ? [
+    ["系统", [env.os.name,env.os.version].filter(Boolean).join(" ")],
+    ["浏览器",env.browser],["访问端",env.client],["模型",env.modelName ?? (env.modelStatus === "unavailable" ? "读取失败" : "平台未公开")],
+    ["模型版本",env.modelVersion ?? (env.modelStatus === "unavailable" ? "读取失败" : "平台未公开")],["回答模式",env.answerMode],
+    ["实际联网搜索",searched == null ? "无法判断" : searched ? "已触发" : "未触发"],["公网 IP",lookup],
+    ["IP 估算位置",[net?.country,net?.region,net?.city].filter(Boolean).join(" / ")],
+    ["IP 查询来源",net?.provider],["IP 查询时间",net?.checkedAt ? time(net.checkedAt) : null],
+    ["环境记录时间",time(env.observedAt)],["采集时区",env.timeZone],["SeeGeo 版本",env.seegeoVersion],
+  ].map(([label,value])=>[label,value || "—"]) : [];
   const evidence = r.search ?? r.mode?.sourceEvidence;
   const search = r.searchSources ?? r.sources?.filter(s => s.kind === "search") ?? [];
   const cites = r.citations ?? r.sources?.filter(s => s.kind === "citation") ?? [];
@@ -103,6 +116,9 @@ export function capture(r) {
     r.error ? el("p",{class:"warning"},r.error) : null,
     searchSummary ? el("p",{class:"muted"},searchSummary) : null,
     r.conversationUrl ? link(r.conversationUrl,"打开豆包原对话") : null,
+    r.questionSetVersion ? el("p",{class:"muted"},`问题集 v${r.questionSetVersion} · 本批选 ${r.batchSelectedCount}/${r.questionSetSize} 题`) : null,
+    r.recaptureMethod ? el("p",{class:"muted"},r.recaptureMethod === "original_conversation" ? "补采方式：恢复原对话" : "补采方式：新回答") : null,
+    el("details",{},el("summary",{},"采集环境"),environmentRows.length ? table(["记录项","值"],environmentRows) : el("p",{class:"muted"},"历史未记录")),
     el("h3",{},"回答正文"),el("div",{class:"answer"},r.answer || "暂无正文"),
     el("h3",{},"顶部工具与搜索"), ...(evidence?.tools ?? []).map(t => el("p",{class:"muted"},t)),
     evidence?.issue ? el("p",{class:"warning"},evidence.issue) : null,

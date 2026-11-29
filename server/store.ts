@@ -21,7 +21,7 @@ export class Store {
     const version = Number(
       this.db.prepare("PRAGMA user_version").get()!.user_version,
     );
-    if (version > 7) throw new Error("数据库版本高于当前程序，请升级程序");
+    if (version > 8) throw new Error("数据库版本高于当前程序，请升级程序");
     if (version > 0 && version < 6 && databasePath !== ":memory:") {
       const backupDir = join(dirname(databasePath), "backups");
       mkdirSync(backupDir, { recursive: true, mode: 0o700 });

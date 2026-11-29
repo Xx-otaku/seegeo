@@ -59,7 +59,11 @@ test("API isolates libraries, snapshots questions and exports matched XLSX/JSON 
     await send(`/api/batches/${batch}/start`,"POST");
     await until(() => data.batchRows()[0].control_state === "completed");
     const result = (await send(`/api/export/results.json?batchId=${batch}`)).json();
+    assert.equal(result.schemaVersion,4);
     assert.equal(result.records[1].question,"同一个问题");
+    assert.equal(result.records[1].questionSetVersion,1);
+    assert.deepEqual(result.questionSets[0].questions.map((q: {text:string})=>q.text),["同一个问题","第二题"]);
+    assert.deepEqual(result.batches[0].selectedQuestionIds,initial.map(q=>q.question_id).reverse());
     assert.deepEqual(result.records[1].sources.map((s: {kind:string;url:string}) => [s.kind,s.url]),[
       ["citation","https://example.org/story"], ["search","https://example.org/search"],
       ["citation","https://example.org/second-reference"],
@@ -69,6 +73,9 @@ test("API isolates libraries, snapshots questions and exports matched XLSX/JSON 
     const response = await send(`/api/export/results.xlsx?batchId=${batch}`);
     const book = new ExcelJS.Workbook();
     await book.xlsx.load(response.rawPayload as unknown as ExcelJS.Buffer);
+    const versions = book.getWorksheet("问题集版本")!;
+    assert.equal(versions.getRow(2).getCell(9).text,"同一个问题");
+    assert.equal(versions.getRow(2).getCell(11).value,true);
     const answers = book.getWorksheet("回答")!;
     assert.equal(answers.getRow(1).getCell(8).text,"正文引用 URL");
     assert.equal(answers.getRow(3).getCell(8).text,"https://example.org/story\nhttps://example.org/second-reference");
@@ -119,7 +126,7 @@ test("schedule records missed slots, does not start drafts, and replays exactly 
 test("source failure gets three retries, pauses for login and repairs the original task",async () => {
   let count=0,repair=false;
   const restore=async () => {
-    if (repair) return capture("正文补齐");
+    if (repair) return capture("待补正文");
     count++;
     return capture("待补正文","failed");
   };
@@ -144,7 +151,7 @@ test("source failure gets three retries, pauses for login and repairs the origin
     assert.equal(await queue.repair(),2);
     await until(()=>data.batchRows()[0].control_state==="completed");
     assert.equal(data.taskRows(b).length,2);
-    assert.equal(data.getResult(first.id)?.answer,"正文补齐");
+    assert.equal(data.getResult(first.id)?.answer,"待补正文");
     assert.ok(data.getResult(first.id)?.recapturedAt);
   } finally {
     await queue.stop();
@@ -189,7 +196,7 @@ test("v6 migration archives other platforms and retains paused Doubao snapshots"
   old.close();
   const data=new Data(path);
   try {
-    assert.equal(data.one<{user_version:number}>("PRAGMA user_version")?.user_version,7);
+    assert.equal(data.one<{user_version:number}>("PRAGMA user_version")?.user_version,8);
     assert.deepEqual(new Libraries(data).all().map(l=>l.name).sort(),["A","默认问题库"]);
     assert.ok(readdirSync(join(folder,"backups")).some(name=>name.startsWith("before-v7")));
     assert.equal(data.batchRows()[0].control_state,"paused");
@@ -199,5 +206,76 @@ test("v6 migration archives other platforms and retains paused Doubao snapshots"
   } finally {
     data.close();
     rmSync(folder,{recursive:true,force:true});
+  }
+});
+
+test("版本按库独立编号，保留整库题序、启停和原批次选题", () => {
+  const {data,libraries,queue}=setup();
+  try {
+    const a=libraries.save("A"), b=libraries.save("B");
+    libraries.import(a,"第一题\n第二题");
+    libraries.import(b,"第一题");
+    const [first,second]=libraries.list(a);
+    const one=queue.create(a,[second.id]);
+    const same=queue.create(a);
+    const other=queue.create(b);
+    libraries.move(a,second.id,-1);
+    libraries.edit(a,first.id,{enabled:false});
+    const next=queue.create(a);
+    const batches=data.batchRows();
+    assert.deepEqual([one,same,other,next].map(id=>batches.find(x=>x.id===id)?.library_version),[1,1,1,2]);
+    assert.deepEqual(data.batchQuestionIds(one),[second.id]);
+    const [v2,v1]=data.versions(a);
+    libraries.clear(a,true);
+    assert.deepEqual(data.version(v1.id)?.questions.map(q=>[q.text,q.enabled]),[["第一题",true],["第二题",true]]);
+    assert.deepEqual(data.version(v2.id)?.questions.map(q=>[q.text,q.enabled]),[["第二题",true],["第一题",false]]);
+  } finally { data.close(); }
+});
+
+test("补采保留原环境，采纳新回答才替换，导出默认隐藏完整 IP", async () => {
+  const {exportScope}=await import("../server/data.js");
+  const environment = (ip: string): NonNullable<Capture["environment"]> => ({
+    observedAt:"2026-11-29T00:00:00Z",timeZone:"Asia/Shanghai",client:"豆包网页版",
+    seegeoVersion:"0.5.1",os:{name:"macOS",version:"26"},
+    browser:"Chrome/130",modelName:null,modelVersion:null,modelStatus:"undisclosed",answerMode:"快速",
+    network:{status:"recorded",ip,city:"测试城市"},
+  });
+  const initialIp="192.0.2.1", newIp="192.0.2.2";
+  let replace=false, finish=false;
+  const {data,libraries,queue}=setup(async () => ({
+    ...capture(replace ? "新正文" : "原正文",replace ? "extracted" : "failed"),
+    environment:environment(replace ? newIp : initialIp),
+  }),async () => {
+    if (replace) throw new Error("原会话打不开");
+    return { ...capture("原正文",finish ? "extracted" : "failed"),environment:environment(newIp) };
+  });
+  try {
+    const a=libraries.save("A");
+    libraries.import(a,"第一题");
+    const batch=queue.create(a);
+    await queue.action(batch,"start");
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    const task=data.taskRows(batch)[0];
+    const original=data.getResult(task.id)!;
+    finish=true;
+    await queue.repair();
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    assert.equal(data.getResult(task.id)?.recaptureMethod,"original_conversation");
+    assert.equal(data.getResult(task.id)?.environment?.network.ip,initialIp);
+    assert.equal(data.getResult(task.id)?.startedAt,original.startedAt);
+    assert.equal(exportScope(data,batch).records[0].environment?.network.ip,undefined);
+    assert.equal(exportScope(data,batch,true).records[0].environment?.network.ip,initialIp);
+    data.patchTask(task.id,{status:"partial"});
+    replace=true;
+    await queue.repair();
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    const updated=data.getResult(task.id)!;
+    assert.equal(updated.answer,"新正文");
+    assert.equal(updated.recaptureMethod,"new_answer");
+    assert.equal(updated.environment?.network.ip,newIp);
+    assert.equal(updated.questionSetVersionId,original.questionSetVersionId);
+  } finally {
+    await queue.stop();
+    data.close();
   }
 });

@@ -49,6 +49,7 @@ export interface Source {
   searchMatches?: { group: number; keywords: string[]; position: number; title: string }[];
 }
 export interface Capture {
+  environment?: import("./environment.js").CaptureEnvironment;
   answer: string;
   html: string;
   sources: Source[];
@@ -65,6 +66,7 @@ export interface Capture {
   finishedAt: string;
 }
 export interface Question {
+  position?: number | null;
   id: number;
   text: string;
   group_name: string;

@@ -794,7 +794,8 @@ export async function collect(
     details?: { mode: Capture["mode"]; model: string | null },
   ) => void,
   signal: AbortSignal,
-  options = { allowAutoSearch: false, timeoutMs: 300000 },
+  options: { allowAutoSearch: boolean; timeoutMs: number; beforeSubmit?: () => Promise<void> } =
+    { allowAutoSearch: false, timeoutMs: 300000 },
 ): Promise<Capture> {
   const startedAt = new Date().toISOString();
   let submitted = false;
@@ -826,6 +827,7 @@ export async function collect(
         "输入框中的问题与原文不一致，未提交",
         "selector",
       );
+    await options.beforeSubmit?.();
     abort();
     onPhase("submitting");
     submitted = true;

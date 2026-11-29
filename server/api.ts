@@ -3,9 +3,11 @@ import serve from "@fastify/static";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z, ZodError } from "zod";
-import { type Data, workbook } from "./data.js";
+import { type Data, exportScope, workbook } from "./data.js";
 import { type Libraries, planSchema } from "./libraries.js";
 import { type Queue } from "./queue.js";
+
+import { networkProvider, networkSetting } from "./environment.js";
 
 const id = z.coerce.number().int().positive();
 const ids = z.array(z.number().int().positive()).min(1);
@@ -40,6 +42,22 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
   app.patch("/api/libraries/:id",req => ({ id:libraries.save(z.object({name}).parse(req.body).name,params.parse(req.params).id) }));
   app.delete("/api/libraries/:id",req => { libraries.clear(params.parse(req.params).id,true); return {ok:true}; });
   app.delete("/api/libraries/:id/questions",req => { libraries.clear(params.parse(req.params).id,false); return {ok:true}; });
+  app.get("/api/libraries/:id/versions",req => data.versions(params.parse(req.params).id));
+  app.get("/api/library-versions/:id",(req,reply) => {
+    const version = data.version(params.parse(req.params).id);
+    if (!version) return reply.code(404).send({error:"问题集版本不存在"});
+    const previous = data.versions(version.libraryId).find(v => v.version === version.version - 1);
+    const {batchId} = batchQuery.parse(req.query);
+    const batch = batchId === undefined ? undefined : data.one<{ version_id:number }>("SELECT version_id FROM batches WHERE id=?",batchId);
+    if (batchId !== undefined && batch?.version_id !== version.id) return reply.code(404).send({error:"批次与问题集版本不匹配"});
+    return { ...version,previous:previous ? data.version(previous.id)?.questions : null,
+      selectedQuestionIds:batchId === undefined ? null : data.batchQuestionIds(batchId) };
+  });
+  app.post("/api/libraries/:id/questions/:qid/move",req => {
+    const p = scoped.parse(req.params);
+    libraries.move(p.id,p.qid,z.object({direction:z.union([z.literal(-1),z.literal(1)])}).parse(req.body).direction);
+    return {ok:true};
+  });
   app.get("/api/libraries/:id/questions",req => libraries.list(params.parse(req.params).id));
   app.post("/api/libraries/:id/questions",req => libraries.import(params.parse(req.params).id,z.object({text:z.string().max(1500000)}).parse(req.body).text));
   app.patch("/api/libraries/:id/questions/:qid",req => {
@@ -80,7 +98,13 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
   app.post("/api/tasks/repair",async () => ({count:await queue.repair()}));
   app.get("/api/missed-slots",() => queue.missed());
   app.post("/api/missed-slots/replay",req => queue.replay(z.object({ids}).parse(req.body).ids));
-  app.get("/api/doubao",() => ({status:queue.collector.state,inUse:!!queue.current}));
+  app.get("/api/doubao",() => ({status:queue.collector.state,inUse:!!queue.current,
+    captureNetwork:data.getSetting<boolean>(networkSetting) === true,networkProvider}));
+  app.put("/api/doubao/network",req => {
+    const {enabled} = z.object({enabled:z.boolean()}).parse(req.body);
+    data.setSetting(networkSetting,enabled);
+    return {enabled};
+  });
   app.post("/api/doubao/login",async () => ({status:await queue.browserAction("login")}));
   app.post("/api/doubao/check",async () => ({status:await queue.collector.check()}));
   app.post("/api/doubao/test",req => queue.browserAction("test",z.object({question:questionText}).parse(req.body).question));
@@ -91,12 +115,18 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
   app.get("/api/results",req => data.results(batchQuery.parse(req.query).batchId)
     .map(({taskId,batchId,library,question,status,finishedAt}) => ({taskId,batchId,library,question,status,finishedAt})));
   app.get("/api/results/:id",(req,reply) => data.getResult(params.parse(req.params).id) ?? reply.code(404).send({error:"结果不存在"}));
+  const exportQuery = batchQuery.extend({includeIp:z.enum(["0","1"]).optional()});
+  const getExport = (query: unknown) => {
+    const {batchId,includeIp} = exportQuery.parse(query);
+    return exportScope(data,batchId,includeIp === "1");
+  };
   app.get("/api/export/results.json",(req,reply) => {
     reply.header("Content-Disposition","attachment; filename=seegeo-results.json");
-    return {schemaVersion:3,records:data.results(batchQuery.parse(req.query).batchId)};
+    return {schemaVersion:4,...getExport(req.query)};
   });
   app.get("/api/export/results.xlsx",async (req,reply) => {
-    const bytes = await workbook(data.results(batchQuery.parse(req.query).batchId));
+    const {records,questionSets,batches} = getExport(req.query);
+    const bytes = await workbook(records,questionSets,batches);
     return reply.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
       .header("Content-Disposition","attachment; filename=seegeo-results.xlsx").send(Buffer.from(bytes));
   });

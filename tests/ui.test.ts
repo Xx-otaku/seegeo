@@ -46,6 +46,10 @@ test("browser follows all four modules from import to source export", {timeout:3
     await page.getByText("已导入 2 条，跳过 0 条重复问题").waitFor();
     await page.getByRole("button",{name:"加入任务列表"}).click();
     await page.getByRole("link",{name:"任务和调度"}).click();
+    await page.getByRole("button",{name:"v1 · 2/2 题"}).click();
+    await page.getByRole("dialog").getByText("本批选中").waitFor();
+    await page.getByRole("dialog").getByText("第一题").waitFor();
+    await page.getByRole("button",{name:"关闭",exact:true}).click();
     await page.getByRole("button",{name:"开始",exact:true}).click();
     await page.getByRole("link",{name:"豆包采集"}).click();
     await page.getByText("已登录").waitFor();
@@ -53,6 +57,10 @@ test("browser follows all four modules from import to source export", {timeout:3
     await page.getByRole("button",{name:"第一题"}).click();
     await page.getByText("示例正文").waitFor();
     await page.getByText("豆包报告 3 篇，网页可见并已采集 1 条",{exact:true}).waitFor();
+    await page.getByText("采集环境",{exact:true}).click();
+    await page.getByText("历史未记录",{exact:true}).waitFor();
+    await page.getByLabel("包含完整 IP 地址").check();
+    assert.match((await page.getByRole("link",{name:"导出 Excel"}).getAttribute("href")) ?? "",/includeIp=1/);
     const task=data.taskRows().find(row=>row.question_text==="第一题");
     assert.equal(task?.status,"succeeded");
     assert.equal(task?.attempts,1);
@@ -64,4 +72,39 @@ test("browser follows all four modules from import to source export", {timeout:3
     await app.close();
     data.close();
   }
+});
+
+test("采集浏览器读取模式和公开模型，并容忍 IP 服务不可用",async () => {
+  const {observeEnvironment,networkEndpoint}=await import("../server/environment.js");
+  const browser=await chromium.launch();
+  try {
+    const context=await browser.newContext();
+    const page=await context.newPage();
+    await page.setContent('<button data-testid="chat_input_action_model" title="模型：测试模型；版本：v2">快速</button>');
+    let requests=0;
+    await context.route(networkEndpoint,route=>{
+      requests++;
+      if (requests >= 3) return route.fulfill({status:429});
+      return route.fulfill({json:{ip:`192.0.2.${requests}`,country_name:"测试国家",region:"测试省",city:"测试市"}});
+    });
+    const signal=new AbortController().signal;
+    const disabled=await observeEnvironment(page,signal,false);
+    assert.equal(disabled.network.status,"disabled");
+    assert.equal(requests,0);
+    const first=await observeEnvironment(page,signal,true);
+    assert.equal(first.answerMode,"快速");
+    assert.equal(first.modelName,"测试模型");
+    assert.equal(first.modelVersion,"v2");
+    assert.equal(first.network.ip,"192.0.2.1");
+    assert.match(first.browser ?? "",/Chrome/);
+    await page.setContent('<button data-testid="chat_input_action_model">快速</button>');
+    const second=await observeEnvironment(page,signal,true);
+    assert.equal(second.modelStatus,"undisclosed");
+    assert.equal(second.network.ip,"192.0.2.2");
+    await page.setContent('<main></main>');
+    const failed=await observeEnvironment(page,signal,true);
+    assert.equal(failed.modelStatus,"unavailable");
+    assert.equal(failed.network.status,"unavailable");
+    assert.equal(context.pages().length,1);
+  } finally { await browser.close(); }
 });

@@ -3,7 +3,9 @@ import { checkAccess, collect, readArchivedDoubaoSources, recoverExisting, selec
 import { CollectorError, type Capture, type Task } from "./types.js";
 import type { Page } from "playwright";
 
-export type Progress = (phase: string, url?: string) => void;
+import { observeEnvironment, type CaptureEnvironment } from "./environment.js";
+
+export type Progress = (phase: string, url?: string, environment?: CaptureEnvironment) => void;
 export const defaultMode: Capture["mode"] = { search: "auto", thinking: false, searchTriggered: null };
 const platform = "doubao";
 const home = platformUrls[platform];
@@ -11,7 +13,7 @@ const home = platformUrls[platform];
 export class Doubao {
   private page?: Page;
   state = "unknown";
-  constructor(private browser = new BrowserPool()) {}
+  constructor(private browser = new BrowserPool(), private networkEnabled = () => false) {}
 
   async login() {
     this.page = await this.browser.login(platform);
@@ -33,15 +35,24 @@ export class Doubao {
       throw error;
     }
   }
-  async fresh(question: string, signal: AbortSignal, progress: Progress) {
+  async fresh(question: string, signal: AbortSignal, progress: Progress): Promise<Capture> {
     const page = await this.getPage(signal);
+    let environment: CaptureEnvironment | undefined;
     return collect(page, platform, question, phase => {
-      if (!signal.aborted) progress(phase, page.url());
-    }, signal, { allowAutoSearch: true, timeoutMs: 120000 }).then(result => {
+      if (!signal.aborted) progress(phase, page.url(), phase === "submitting" ? environment : undefined);
+    }, signal, { allowAutoSearch: true, timeoutMs: 120000, beforeSubmit: async () => {
+      environment = await observeEnvironment(page,signal,this.networkEnabled());
+    } }).then(result => {
       this.state = "ready";
-      return result;
+      return { ...result, model:environment?.modelName ?? result.model, environment };
     }).catch(error => {
-      if (error instanceof CollectorError && ["login","verification"].includes(error.kind)) this.state = error.kind;
+      if (error instanceof CollectorError) {
+        if (["login","verification"].includes(error.kind)) this.state = error.kind;
+        if (error.partial && environment) {
+          error.partial.environment = environment;
+          error.partial.model = environment.modelName;
+        }
+      }
       throw error;
     });
   }

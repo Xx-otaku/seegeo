@@ -31,7 +31,19 @@ export class Libraries {
   }
   list(id: number) {
     this.get(id);
-    return this.data.rows<Question>("SELECT * FROM questions WHERE library_id=? AND deleted_at IS NULL ORDER BY id",id);
+    return this.data.rows<Question>("SELECT * FROM questions WHERE library_id=? AND deleted_at IS NULL ORDER BY COALESCE(position,id),id",id);
+  }
+  move(id: number, question: number, direction: -1 | 1) {
+    this.data.transaction(() => {
+      const list = this.list(id);
+      const index = list.findIndex(q => q.id === question);
+      if (index < 0) throw new Error("问题不存在");
+      const neighbor = list[index + direction];
+      if (!neighbor) return;
+      const current = list[index];
+      this.data.run("UPDATE questions SET position=? WHERE id=?",neighbor.position ?? neighbor.id,current.id);
+      this.data.run("UPDATE questions SET position=? WHERE id=?",current.position ?? current.id,neighbor.id);
+    });
   }
   import(id: number, input: string) {
     const lib = this.get(id);

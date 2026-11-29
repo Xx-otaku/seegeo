@@ -1,6 +1,7 @@
 import { type Batch, type Data, type Library, type Plan, type Slot } from "./data.js";
 import { type Libraries } from "./libraries.js";
 import { CollectorError, type Capture } from "./types.js";
+import type { CaptureEnvironment } from "./environment.js";
 import { type Doubao } from "./doubao.js";
 
 const shanghai = 8 * 3600000;
@@ -8,7 +9,8 @@ const day = 24 * 3600000;
 const stamp = (time = Date.now()) => new Date(time).toISOString();
 const terminal = "'succeeded','partial','failed','skipped','cancelled'";
 type Collector = Pick<Doubao, "fresh" | "restore" | "interrupt" | "check" | "close" | "login" | "state">;
-type Repair = { repair: number; repair_url: string | null; repair_replace: number };
+type PendingEnvironment = { url: string | null; environment: CaptureEnvironment };
+type Repair = { repair: number; repair_url: string | null; repair_replace: number; pending_environment: string | null };
 
 export function slotsBetween(plan: Plan, from: number, until: number) {
   const slots: number[] = [];
@@ -81,11 +83,13 @@ export class Queue {
   create(library: number, ids?: number[], trigger = "manual", planned?: string, now = Date.now()) {
     return this.data.transaction(() => {
       const lib = this.libraries.get(library);
-      const questions = this.libraries.list(library).filter(q => q.enabled && (!ids || ids.includes(q.id)));
+      const list = this.libraries.list(library);
+      const questions = list.filter(q => q.enabled && (!ids || ids.includes(q.id)));
       if (ids && questions.length !== new Set(ids).size) throw new Error("部分问题不存在或未启用");
       if (!questions.length) throw new Error("没有启用的问题");
-      const batch = Number(this.data.run("INSERT INTO batches(trigger,scheduled_at,created_at,control_state,library_id,library_name,queued_at) VALUES(?,?,?,?,?,?,?)",
-        trigger,planned ?? null,stamp(now),trigger === "manual" ? "draft" : "queued",library,lib.name,trigger === "manual" ? null : stamp(now)).lastInsertRowid);
+      const version = this.data.snapshot(library,list.map(q => ({id:q.id,text:q.text,enabled:!!q.enabled,version:q.version})),stamp(now));
+      const batch = Number(this.data.run("INSERT INTO batches(trigger,scheduled_at,created_at,control_state,library_id,library_name,queued_at,version_id,selected_count) VALUES(?,?,?,?,?,?,?,?,?)",
+        trigger,planned ?? null,stamp(now),trigger === "manual" ? "draft" : "queued",library,lib.name,trigger === "manual" ? null : stamp(now),version,questions.length).lastInsertRowid);
       for (const q of questions) this.data.run("INSERT INTO tasks(batch_id,question_id,question_text,question_version,group_name,platform) VALUES(?,?,?,?,?,'doubao')",batch,q.id,q.text,q.version,lib.name);
       return batch;
     });
@@ -146,7 +150,7 @@ export class Queue {
           this.data.run("DELETE FROM task_attempts WHERE task_id=?",t.id);
           this.data.run("DELETE FROM baseline_reviews WHERE task_id=?",t.id);
           this.data.run(`UPDATE tasks SET deleted_at=?,status='cancelled',answer=NULL,answer_html=NULL,sources='[]',mode=NULL,
-            source_status=NULL,model=NULL,conversation_url=NULL,repair_url=NULL,diagnostic=NULL,error=NULL WHERE id=?`,stamp(),t.id);
+            source_status=NULL,environment=NULL,pending_environment=NULL,recapture_method=NULL,model=NULL,conversation_url=NULL,repair_url=NULL,diagnostic=NULL,error=NULL WHERE id=?`,stamp(),t.id);
           this.finish(t.batch_id);
           this.data.run(`UPDATE batches SET control_state='running' WHERE id=? AND control_state='waiting'
             AND NOT EXISTS(SELECT 1 FROM tasks WHERE batch_id=? AND deleted_at IS NULL AND platform='doubao'
@@ -241,29 +245,39 @@ export class Queue {
     const signal = AbortSignal.any([controller.signal,deadline]);
     this.data.run("UPDATE batches SET control_state='running',actual_at=COALESCE(actual_at,?) WHERE id=?",stamp(),task.batch_id);
     this.data.patchTask(task.id,{ status: "running", attempts: task.attempts + 1 });
-    const extra = this.data.one<Repair>("SELECT repair,repair_url,repair_replace FROM tasks WHERE id=?",task.id)!;
+    const extra = this.data.one<Repair>("SELECT repair,repair_url,repair_replace,pending_environment FROM tasks WHERE id=?",task.id)!;
     const attempt = this.data.beginAttempt(task.id,extra.repair ? "repair" : "capture");
     const oldUrl = extra.repair ? extra.repair_url : task.conversation_url;
     const matchesSaved = !!task.answer && !extra.repair_replace && task.phase === "completed";
     let got: Capture | undefined;
+    const pending = extra.pending_environment ? JSON.parse(extra.pending_environment) as PendingEnvironment : null;
+    let restored = false;
     let error = "信源采集不完整";
     try {
       got = await this.bounded((async () => {
         if (oldUrl) {
           try {
-            return await this.collector.restore(task,oldUrl,signal,matchesSaved);
+            const result = await this.collector.restore(task,oldUrl,signal,matchesSaved);
+            restored = true;
+            if (!matchesSaved && pending?.url === oldUrl) {
+              result.environment = pending.environment;
+              result.model = result.environment.modelName;
+            }
+            return result;
           } catch (e) {
             signal.throwIfAborted();
             if (e instanceof CollectorError && ["login","verification"].includes(e.kind)) throw e;
           }
         }
-        return this.collector.fresh(task.question_text,signal,(phase,url) => {
+        let submittedEnvironment: CaptureEnvironment | undefined;
+        return this.collector.fresh(task.question_text,signal,(phase,url,environment) => {
           if (signal.aborted) return;
           if (!task.answer) this.data.patchTask(task.id,{ phase });
-          if (url && /^https:\/\/www\.doubao\.com\/chat\/.+/.test(url)) {
-            if (extra.repair && ["submitted","extracting"].includes(phase)) this.data.run("UPDATE tasks SET repair_url=?,repair_replace=1 WHERE id=?",url,task.id);
-            else if (!extra.repair && !task.answer && ["submitted","extracting"].includes(phase)) this.data.patchTask(task.id,{ conversation_url:url });
-          }
+          if (phase === "submitting") submittedEnvironment = environment;
+          if (!url || !/^https:\/\/www\.doubao\.com\/chat\/.+/.test(url) || !["submitted","extracting"].includes(phase)) return;
+          const submitted = submittedEnvironment ? JSON.stringify({url,environment:submittedEnvironment}) : null;
+          if (extra.repair) this.data.run("UPDATE tasks SET repair_url=?,repair_replace=1,pending_environment=? WHERE id=?",url,submitted,task.id);
+          else if (!task.answer) this.data.run("UPDATE tasks SET conversation_url=?,pending_environment=? WHERE id=?",url,submitted,task.id);
         });
       })(),controller);
     } catch (e) {
@@ -288,7 +302,12 @@ export class Queue {
         await this.collector.interrupt().catch(() => {});
       }
       if (e instanceof CollectorError && e.partial?.answer && !task.answer) {
-        this.data.patchTask(task.id,{ answer:e.partial.answer, conversation_url:e.partial.conversationUrl, mode:e.partial.mode });
+        const partial = e.partial;
+        this.data.transaction(() => {
+          this.data.patchTask(task.id,{ answer:partial.answer,conversation_url:partial.conversationUrl,
+            mode:partial.mode,model:partial.model,started_at:partial.startedAt });
+          if (partial.environment) this.data.run("UPDATE tasks SET environment=? WHERE id=?",JSON.stringify(partial.environment),task.id);
+        });
       }
     }
     if (controller.signal.aborted) {
@@ -299,21 +318,26 @@ export class Queue {
     this.data.transaction(() => {
       const complete = got && got.sourceStatus !== "failed";
       const retry = (task.automatic_retries ?? 0) < 3;
-      if (got && (complete || !task.answer || (matchesSaved && got.answer === task.answer && got.conversationUrl === task.conversation_url))) {
+      if (got && (complete || !task.answer || (restored && matchesSaved))) {
         if (!complete && task.answer) {
           got.sources = [...new Map([...task.sources,...got.sources].map(s => [JSON.stringify([s.kind,s.url,s.url ? "" : s.order]),s])).values()];
         }
-        this.data.completeTask(task.id,got);
+        const original = restored && matchesSaved;
+        this.data.completeTask(task.id,original ? { ...got, answer:task.answer!, html:task.answer_html ?? got.html,
+          startedAt:task.started_at ?? got.startedAt, finishedAt:task.finished_at ?? got.finishedAt, model:task.model } : got);
+        if (!original && (!restored || extra.repair_replace || got.environment)) this.data.run("UPDATE tasks SET environment=? WHERE id=?",
+          got.environment ? JSON.stringify(got.environment) : null,task.id);
+        if (extra.repair) this.data.run("UPDATE tasks SET recaptured_at=?,recapture_method=? WHERE id=?",
+          stamp(),restored && !extra.repair_replace ? "original_conversation" : "new_answer",task.id);
       }
       if (complete) {
-        if (extra.repair) this.data.run("UPDATE tasks SET recaptured_at=? WHERE id=?",stamp(),task.id);
-        this.data.run("UPDATE tasks SET repair=0,repair_url=NULL,repair_replace=0 WHERE id=?",task.id);
+        this.data.run("UPDATE tasks SET repair=0,repair_url=NULL,repair_replace=0,pending_environment=NULL WHERE id=?",task.id);
       } else {
         const saved = this.data.task(task.id)!;
         this.data.patchTask(task.id,{ status:retry ? "paused" : saved.answer ? "partial" : "failed",
           error:got?.mode.sourceEvidence?.issue ?? got?.mode.sourceEvidence?.groups?.find(g => g.issue)?.issue ?? error, automatic_retries:(task.automatic_retries ?? 0) + (retry ? 1 : 0),
           finished_at:retry ? null : stamp() });
-        if (!retry) this.data.run("UPDATE tasks SET repair=0,repair_url=NULL,repair_replace=0 WHERE id=?",task.id);
+        if (!retry) this.data.run("UPDATE tasks SET repair=0,repair_url=NULL,repair_replace=0,pending_environment=NULL WHERE id=?",task.id);
       }
       this.data.endAttempt(attempt,complete ? "succeeded" : retry ? "retry" : "failed",this.data.task(task.id)!,complete ? undefined : error);
       this.finish(task.batch_id);
