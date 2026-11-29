@@ -1,8 +1,8 @@
 {
   "name": "seegeo",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "private": true,
-  "description": "本机三平台回答与来源监测",
+  "description": "本机豆包回答与信源采集",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -22,19 +22,13 @@
     "diff": "^8.0.2",
     "exceljs": "^4.4.0",
     "fastify": "^5.6.0",
-    "lucide-react": "^0.468.0",
     "playwright": "^1.56.0",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
     "tsx": "^4.20.6",
     "zod": "^4.1.12"
   },
   "devDependencies": {
     "@types/diff": "^7.0.2",
     "@types/node": "^24.10.0",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "@vitejs/plugin-react": "^5.0.4",
     "typescript": "^5.9.3",
     "vite": "^7.1.12"
   },

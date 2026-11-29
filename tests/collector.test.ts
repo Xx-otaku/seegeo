@@ -89,7 +89,7 @@ test("question ownership ignores only rendering whitespace, never missing or cha
 test("Doubao stores the complete visible list and distinguishes reported total from visible references", async () => {
   await page.setContent(`<div data-testid="receive_message"><div>搜索 2 个关键词，参考 3 篇资料</div><div data-testid="message_text_content">回答正文没有引用。</div><a data-thinking-box-tool-call href="https://one.example/a">1.第一篇</a><a data-thinking-box-tool-call href="https://two.example/b">2.第二篇</a></div>`);
   const result = await extractSources(page, "doubao", page.locator('[data-testid="message_text_content"]'));
-  assert.equal(result.status, "extracted");
+  assert.equal(result.status, "failed");
   assert.equal(result.evidence?.reported, 3);
   assert.equal(result.evidence?.visible, 2);
   assert.equal(result.sources.length, 2);
@@ -148,7 +148,7 @@ test("Doubao expands nested search groups, collecting each accordion section bef
       }
     </script>`);
   const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
-  assert.equal(result.status, "extracted");
+  assert.equal(result.status, "failed");
   assert.equal(result.searched, true);
   assert.deepEqual(result.evidence?.groups?.map(g => [g.reported, g.visible, g.resolved]), [[3, 2, 2], [2, 2, 2]]);
   assert.deepEqual(result.sources[1].searchMatches?.map(m => m.keywords), [["外墙推荐"], ["品牌报价", "施工门店"]]);
@@ -209,6 +209,7 @@ test("archived Doubao repair matches the reply to its own question before readin
   const reply = (site: string) => `<div data-testid="receive_message">
     <div>搜索 1 个关键词，参考 1 篇资料</div>
     <a data-thinking-box-tool-call href="https://${site}/article">1.资料</a>
+    <div data-testid="message_text_content">正文开头</div>
     <div data-testid="message_text_content">相同的回答文字</div>
   </div>`;
   await page.route(url, route => route.fulfill({
@@ -220,6 +221,7 @@ test("archived Doubao repair matches the reply to its own question before readin
     const task = { answer: "相同的回答文字", question_text: "原问题", conversation_url: url } as Task;
     const result = await readArchivedDoubaoSources(page, task);
     assert.deepEqual(result.sources.map(source => source.url), ["https://right.example/article"]);
+    assert.equal(result.answer,"正文开头\n\n相同的回答文字");
     await assert.rejects(readArchivedDoubaoSources(page, { ...task, conversation_url: url + "-different" }), /未能打开/);
   } finally {
     await page.unroute(url);
@@ -238,4 +240,33 @@ test("Doubao preserves the keyword and missing entry when a displayed link canno
   assert.equal(result.status, "failed");
   assert.deepEqual(result.sources.map(source => source.url), ["https://source.example/known", "https://source.example/clicked"]);
   assert.deepEqual(result.evidence?.groups?.[0].missing, [{ position: 3, title: "只有标题", keywords: ["外墙报价"] }]);
+});
+
+test("Doubao opens a timer and reading section, then retains links under each keyword", async () => {
+  await page.setContent(`
+    <article data-testid="receive_message">
+      <button aria-expanded="false" onclick="this.setAttribute('aria-expanded','true'); document.getElementById('stages').hidden=false">
+        <span data-testid="preamble-elapsed-timer">共用时 19 秒</span>
+      </button>
+      <div id="stages" hidden>
+        <div onclick="document.getElementById('groups').hidden=false">已阅读内容</div>
+        <div id="groups" hidden>
+          <button onclick="document.getElementById('links').hidden=false">搜索 2 个关键词，参考 2 篇资料</button>
+          <div id="links" hidden>
+            <p>“第一组”</p>
+            <div data-thinking-box-tool-call><a href="https://one.example/a">1. 第一篇</a></div>
+            <p>“第二组”</p>
+            <a href="https://two.example/b">1. 第二篇</a>
+          </div>
+        </div>
+      </div>
+      <div data-testid="message_text_content">回答正文<a data-testid="inline-citation" data-citation-index="1" href="https://one.example/a">引用1</a></div>
+    </article>`);
+  const got = await extractSources(page,"doubao",page.getByTestId("message_text_content"));
+  assert.equal(got.status,"extracted",JSON.stringify(got));
+  assert.deepEqual(got.evidence?.groups?.[0].keywords,["第一组","第二组"]);
+  assert.deepEqual(got.sources.filter(s=>s.kind==="search").map(s=>[s.url,s.searchMatches?.[0].keywords]),[
+    ["https://one.example/a",["第一组"]],["https://two.example/b",["第二组"]],
+  ]);
+  assert.equal(got.sources.find(s=>s.kind==="citation")?.marker,"1");
 });

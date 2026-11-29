@@ -1,0 +1,119 @@
+import { join, dirname } from "node:path";
+import { mkdirSync, chmodSync } from "node:fs";
+import ExcelJS from "exceljs";
+import { dataDir } from "./config.js";
+import { Store } from "./store.js";
+
+export type Library = { id: number; name: string; deleted_at: string | null; schedule: string | null; cursor: number | null };
+export type Batch = { id: number; library_id: number | null; library_name: string | null; control_state: string; scheduled_at: string | null; actual_at: string | null; trigger: string; created_at: string; finished_at: string | null };
+export type Slot = { id: number; library_id: number; library_name: string; planned_at: string; state: string; batch_id: number | null; reason: string | null };
+export type Plan = { weekdays: number[]; times: string[]; enabled: boolean };
+
+export class Data extends Store {
+  constructor(path = join(dataDir, "seegeo.sqlite")) {
+    super(path);
+    if (this.one<{ user_version: number }>("PRAGMA user_version")?.user_version === 7) return;
+    if (path !== ":memory:") {
+      const folder = join(dirname(path), "backups");
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const backup = join(folder, `before-v7-${Date.now()}.sqlite`);
+      this.db.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`);
+      chmodSync(backup, 0o600);
+    }
+    this.transaction(() => this.db.exec(`
+      CREATE TABLE libraries(id INTEGER PRIMARY KEY, name TEXT NOT NULL, deleted_at TEXT, schedule TEXT, cursor INTEGER);
+      CREATE UNIQUE INDEX live_library_names ON libraries(name) WHERE deleted_at IS NULL;
+      INSERT INTO libraries(name) SELECT DISTINCT COALESCE(NULLIF(TRIM(group_name),''),'默认问题库') FROM questions;
+      ALTER TABLE questions ADD COLUMN library_id INTEGER REFERENCES libraries(id);
+      UPDATE questions SET library_id=(SELECT id FROM libraries WHERE name=COALESCE(NULLIF(TRIM(questions.group_name),''),'默认问题库'));
+      CREATE INDEX questions_library ON questions(library_id,id);
+      ALTER TABLE batches ADD COLUMN library_id INTEGER REFERENCES libraries(id);
+      ALTER TABLE batches ADD COLUMN library_name TEXT;
+      ALTER TABLE batches ADD COLUMN actual_at TEXT;
+      ALTER TABLE batches ADD COLUMN queued_at TEXT;
+      ALTER TABLE tasks ADD COLUMN recaptured_at TEXT;
+      ALTER TABLE tasks ADD COLUMN repair INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN repair_url TEXT;
+      ALTER TABLE tasks ADD COLUMN repair_replace INTEGER NOT NULL DEFAULT 0;
+      UPDATE batches SET actual_at=(SELECT MIN(started_at) FROM tasks WHERE batch_id=batches.id);
+      UPDATE batches SET control_state='paused'
+        WHERE finished_at IS NULL AND EXISTS(SELECT 1 FROM tasks WHERE batch_id=batches.id AND platform='doubao' AND deleted_at IS NULL);
+      CREATE TABLE schedule_slots(id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL REFERENCES libraries(id),
+        library_name TEXT NOT NULL, planned_at TEXT NOT NULL, state TEXT NOT NULL, batch_id INTEGER REFERENCES batches(id),
+        reason TEXT, UNIQUE(library_id, planned_at));
+      PRAGMA user_version=7;
+    `));
+  }
+  one<T>(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).get(...args) as T | undefined;
+  }
+  rows<T>(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).all(...args) as T[];
+  }
+  run(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).run(...args);
+  }
+  batchRows() {
+    return this.rows<Batch & { total: number; done: number }>(`SELECT b.*, COUNT(t.id) total,
+      SUM(t.status IN ('succeeded','partial','failed','skipped','cancelled')) done
+      FROM batches b JOIN tasks t ON t.batch_id=b.id AND t.platform='doubao' AND t.deleted_at IS NULL
+      GROUP BY b.id ORDER BY b.id DESC`);
+  }
+  taskRows(batch?: number) {
+    return this.tasks({ platform: "doubao", batchId: batch });
+  }
+  getResult(id: number) {
+    const row = this.task(id);
+    if (row?.platform !== "doubao") return;
+    const batch = this.one<Batch>("SELECT * FROM batches WHERE id=?", row.batch_id)!;
+    const extra = this.one<{ recaptured_at: string | null }>("SELECT recaptured_at FROM tasks WHERE id=?", id);
+    return {
+      taskId: row.id, batchId: row.batch_id, library: batch.library_name || row.group_name || "默认问题库",
+      plannedAt: batch.scheduled_at, batchStartedAt: batch.actual_at, question: row.question_text,
+      questionVersion: row.question_version, answer: row.answer, conversationUrl: row.conversation_url,
+      startedAt: row.started_at, finishedAt: row.finished_at, recapturedAt: extra?.recaptured_at,
+      status: row.status, sourceStatus: row.source_status, error: row.error, model: row.model,
+      search: row.mode?.sourceEvidence ?? null, searchSources: row.sources.filter(s => s.kind === "search"),
+      citations: row.sources.filter(s => s.kind === "citation"),
+    };
+  }
+  results(batch?: number) {
+    return this.taskRows(batch).filter(t => t.answer || t.finished_at && t.status !== "cancelled").map(t => this.getResult(t.id)!);
+  }
+}
+
+export async function workbook(records: ReturnType<Data["results"]>) {
+  const book = new ExcelJS.Workbook();
+  const answers = book.addWorksheet("回答");
+  const sources = book.addWorksheet("信源");
+  answers.addRow(["任务 ID","批次 ID","问题库","原计划时间","批次开始时间","问题","正文","会话","采集开始","采集结束","补采时间","状态","来源状态","异常"]);
+  sources.addRow(["任务 ID","类别","分组/编号","关键词","标题","网站","URL","异常","呈现方式"]);
+  for (const r of records) {
+    const row = answers.addRow([r.taskId,r.batchId,r.library,r.plannedAt,r.batchStartedAt,r.question,
+      null,r.conversationUrl,r.startedAt,r.finishedAt,r.recapturedAt,r.status,r.sourceStatus,r.error]);
+    const characters = Array.from(r.answer ?? "");
+    for (let i = 0; i < characters.length; i += 16000) {
+      const column = i === 0 ? 7 : 14 + i / 16000;
+      if (i) answers.getRow(1).getCell(column).value = `正文续 ${i / 16000}`;
+      row.getCell(column).value = characters.slice(i,i+16000).join("");
+    }
+    for (const s of [...r.searchSources,...r.citations]) {
+      const matches = s.searchMatches?.length ? s.searchMatches : [{ group: "", keywords: [], position: s.marker ?? "", title: s.title }];
+      for (const m of matches) sources.addRow([r.taskId,s.kind === "search" ? "顶部搜索" : "正文引用",
+        [m.group,m.position].filter(Boolean).join("/"),m.keywords.join("、"),m.title,s.site,s.url,s.issue,s.presentation]);
+    }
+    for (const g of r.search?.groups ?? []) {
+      sources.addRow([r.taskId,"搜索组",g.group,g.keywords.join("、"),null,null,null,`报告 ${g.reported}，展示 ${g.visible}，解析 ${g.resolved}${g.issue ? "；"+g.issue : ""}`]);
+      for (const missing of g.missing) sources.addRow([r.taskId,"顶部搜索",`${g.group}/${missing.position}`,missing.keywords?.join("、"),missing.title,missing.site,null,"URL 缺失"]);
+    }
+    for (const tool of r.search?.tools ?? []) sources.addRow([r.taskId,"工具执行",null,null,tool]);
+  }
+  for (const sheet of [answers,sources]) {
+    sheet.views = [{ state: "frozen", ySplit: 1 }];
+    sheet.getRow(1).font = { bold: true };
+    sheet.columns.forEach(c => { c.width = 22; });
+  }
+  answers.getColumn(7).width = 64;
+  sources.getColumn(7).width = 65;
+  return book.xlsx.writeBuffer();
+}

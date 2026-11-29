@@ -23,7 +23,7 @@ const submitted = (t: Task) =>
 type Dependencies = {
   collect?: typeof collect;
   recover?: typeof recoverExisting;
-  readArchivedSources?: typeof readArchivedDoubaoSources;
+  readArchivedSources?: (...args: Parameters<typeof readArchivedDoubaoSources>) => Promise<Omit<Awaited<ReturnType<typeof readArchivedDoubaoSources>>, "answer" | "html">>;
   delayMs?: number;
   diagnostics?: boolean;
   pauseGraceMs?: number;

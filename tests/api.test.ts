@@ -1,389 +1,182 @@
-import { before, after, test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
-import { once } from "node:events";
-import { Store } from "../server/store.js";
-let child: ChildProcess, base: string, token: string, questionId: number;
-const dir = mkdtempSync(join(tmpdir(), "seegeo-api-"));
-async function request(
-  path: string,
-  body?: unknown,
-  method = body === undefined ? "GET" : "POST",
-) {
-  const r = await fetch(base + path, {
-    method,
-    headers: {
-      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      "X-Seegeo-Token": token,
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  return { status: r.status, data: await r.json() };
+import ExcelJS from "exceljs";
+import { appFor } from "../server/api.js";
+import { Data } from "../server/data.js";
+import { Libraries } from "../server/libraries.js";
+import { Queue } from "../server/queue.js";
+import { defaultMode } from "../server/doubao.js";
+import { CollectorError, type Capture } from "../server/types.js";
+import { setTimeout as delay } from "node:timers/promises";
+
+const capture = (answer = "正文", sourceStatus: Capture["sourceStatus"] = "extracted"): Capture => ({
+  answer,html:"",model:null,mode:defaultMode,sourceStatus,
+  sources:[{kind:"citation",url:"https://example.org/story",site:"example.org",title:"信源",snippet:"",order:1}],
+  conversationUrl:"https://www.doubao.com/chat/test",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),
+});
+function setup(fresh = async () => capture(), restore = async () => capture()) {
+  const data = new Data(":memory:");
+  const libraries = new Libraries(data);
+  const collector = { fresh, restore, state:"ready",check:async () => "ready" as const, login:async () => "ready" as const,interrupt:async () => {},close:async () => {} };
+  const queue = new Queue(data,libraries,collector);
+  return { data,libraries,queue,collector };
 }
-before(async () => {
-  const socket = createServer();
-  socket.listen(0, "127.0.0.1");
-  await once(socket, "listening");
-  const port = (socket.address() as { port: number }).port;
-  await new Promise<void>((r) => socket.close(() => r()));
-  base = `http://127.0.0.1:${port}/api`;
-  child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, SEEGEO_DATA_DIR: dir, SEEGEO_PORT: String(port) },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  for (let i = 0; i < 100; i++) {
-    try {
-      const r = await fetch(base + "/state");
-      if (r.ok) {
-        token = (await r.json()).token;
-        break;
-      }
-    } catch {}
-    await new Promise((r) => setTimeout(r, 50));
+async function until(check: () => boolean) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await delay(10);
   }
-  assert.ok(token, "隔离测试服务应启动");
-  await request("/pause", {});
-});
-after(async () => {
-  if (child?.exitCode === null) {
-    child.kill("SIGTERM");
-    await once(child, "close");
+  assert.ok(check(),"期望状态未出现");
+}
+test("API isolates libraries, snapshots questions and exports matched XLSX/JSON records", async () => {
+  const {data,libraries,queue} = setup();
+  const app = await appFor(data,libraries,queue,4317,false);
+  const host = "127.0.0.1:4317";
+  const state = await app.inject({url:"/api/state",headers:{host}});
+  const token = state.json().token;
+  const send = (url:string,method:"GET"|"POST"|"PATCH"|"DELETE" = "GET",payload?:object) =>
+    app.inject({url,method,headers:{host,"x-seegeo-token":token},payload});
+  try {
+    assert.equal((await app.inject({url:"/api/libraries",method:"POST",headers:{host},payload:{name:"A"}})).statusCode,403);
+    assert.equal((await app.inject({url:"/api/libraries",method:"POST",headers:{host,origin:"https://example.org","x-seegeo-token":token},payload:{name:"A"}})).statusCode,403);
+    const a = (await send("/api/libraries","POST",{name:"A"})).json().id;
+    const b = (await send("/api/libraries","POST",{name:"B"})).json().id;
+    assert.deepEqual((await send(`/api/libraries/${a}/questions`,"POST",{text:"同一个问题\n\n同一个问题\n第二题"})).json(),{added:2,skipped:1});
+    assert.deepEqual((await send(`/api/libraries/${b}/questions`,"POST",{text:"同一个问题"})).json(),{added:1,skipped:0});
+    const batch = (await send("/api/batches","POST",{libraryId:a})).json().id;
+    const initial = data.taskRows(batch);
+    assert.equal(initial.length,2);
+    assert.equal(data.batchRows()[0].control_state,"draft");
+    assert.equal(queue.current,null);
+    await send(`/api/libraries/${a}/questions/${initial[1].question_id}`,"PATCH",{text:"已改动"});
+    await send(`/api/batches/${batch}/start`,"POST");
+    await until(() => data.batchRows()[0].control_state === "completed");
+    const result = (await send(`/api/export/results.json?batchId=${batch}`)).json();
+    assert.equal(result.records[1].question,"同一个问题");
+    assert.equal(result.records[1].citations[0].url,"https://example.org/story");
+    const response = await send(`/api/export/results.xlsx?batchId=${batch}`);
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(response.rawPayload as unknown as ExcelJS.Buffer);
+    assert.equal(book.getWorksheet("信源")?.getRow(3).getCell(1).value,result.records[1].taskId);
+    await send(`/api/libraries/${a}`,"DELETE");
+    assert.equal(data.results(batch).length,2);
+    await send("/api/tasks/delete","POST",{ids:[initial[0].id]});
+    assert.equal(data.results(batch).length,1);
+    assert.equal((await send("/api/baseline")).statusCode,404);
+  } finally {
+    await queue.stop();
+    await app.close();
+    data.close();
   }
-  rmSync(dir, { recursive: true, force: true });
 });
-test("local mutation token and origin checks reject unauthenticated/cross-site requests", async () => {
-  const noToken = await fetch(base + "/resume", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: "{}",
-  });
-  assert.equal(noToken.status, 403);
-  const foreign = await fetch(base + "/resume", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Seegeo-Token": token,
-      Origin: "https://untrusted.example",
-    },
-    body: "{}",
-  });
-  assert.equal(foreign.status, 403);
+test("schedule records missed slots, does not start drafts, and replays exactly once",async () => {
+  const {data,libraries,queue} = setup();
+  try {
+    const a=libraries.save("A"),b=libraries.save("B");
+    for (const id of [a,b]) {
+      libraries.import(id,"一题");
+      libraries.schedule(id,{enabled:true,weekdays:[0,1,2,3,4,5,6],times:["09:00","14:00"]},Date.parse("2026-11-29T00:00:00Z"));
+    }
+    const draft=queue.create(a);
+    queue.tick(Date.parse("2026-11-29T05:59:58Z"));
+    assert.equal(queue.missed().length,2);
+    assert.equal(data.batchRows().length,1);
+    queue.tick(Date.parse("2026-11-29T06:00:02Z"));
+    assert.equal(data.batchRows().length,3);
+    await until(()=>data.batchRows().filter(r=>r.control_state==="completed").length===2);
+    assert.equal(data.batchRows().find(r=>r.id===draft)?.control_state,"draft");
+    const slot=queue.missed()[0];
+    assert.deepEqual(queue.replay([slot.id]).batches,queue.replay([slot.id]).batches);
+    assert.equal(data.batchRows().length,4);
+    queue.tick(Date.parse("2026-11-30T06:00:02Z"));
+    assert.equal(queue.missed().length,6);
+  } finally {
+    await queue.stop();
+    data.close();
+  }
 });
-test("question import, version update and schedule settings round-trip through actual HTTP API", async () => {
-  const r = await request("/questions/import", {
-    format: "csv",
-    content: '问题,分组\n"问题,甲",行业\n问题乙,品牌\n"问题,甲",行业',
-  });
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.data, { added: 2, skipped: 1 });
-  const questions = (await request("/questions")).data;
-  questionId = questions.find((q: any) => q.text === "问题,甲").id;
-  await request("/questions/" + questionId, { text: "新问题甲" }, "PATCH");
-  assert.equal((await request("/questions/" + questionId)).data.version, 2);
-  const result = await request(
-    "/settings",
-    {
-      schedule: {
-        enabled: false,
-        frequency: "daily",
-        weekday: 1,
-        hour: 20,
-        minute: 30,
-      },
-    },
-    "PATCH",
-  );
-  assert.equal(result.status, 200);
-  const state = (await request("/state")).data;
-  assert.equal(state.schedule.hour, 20);
-  assert.equal(state.schedule.timezone, "Asia/Shanghai");
-  assert.equal(state.paused, true);
+test("source failure gets three retries, pauses for login and repairs the original task",async () => {
+  let count=0,repair=false;
+  const restore=async () => {
+    if (repair) return capture("正文补齐");
+    count++;
+    return capture("待补正文","failed");
+  };
+  const {data,libraries,queue}=setup(async ()=>{
+    count++;
+    if (count===1) throw new CollectorError("需要验证","verification");
+    return capture("待补正文","failed");
+  },restore);
+  try {
+    const l=libraries.save("A"); libraries.import(l,"一题\n二题");
+    const b=queue.create(l);
+    await queue.action(b,"start");
+    await until(()=>data.batchRows()[0].control_state==="waiting");
+    const first=data.taskRows(b).at(-1)!;
+    assert.equal(first.automatic_retries,0);
+    await queue.action(b,"resume");
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    assert.equal(data.task(first.id)?.status,"partial");
+    assert.equal(data.task(first.id)?.automatic_retries,3);
+    assert.equal(count,9);
+    repair=true;
+    assert.equal(await queue.repair(),2);
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    assert.equal(data.taskRows(b).length,2);
+    assert.equal(data.getResult(first.id)?.answer,"正文补齐");
+    assert.ok(data.getResult(first.id)?.recapturedAt);
+  } finally {
+    await queue.stop();
+    data.close();
+  }
 });
-test("exports keep source associations, safe CSV and complete JSON; archived questions remain readable", async () => {
-  const store = new Store(join(dir, "seegeo.sqlite"));
-  const batch = store.createBatch("test", ["deepseek"], [questionId]);
-  const task = store.tasks({ batchId: batch })[0];
-  store.completeTask(task.id, {
-    answer: '=原始回答\n中文,"引号"',
-    html: "<p>原始回答</p>",
-    model: null,
-    mode: { search: "enabled", thinking: false, searchTriggered: true },
-    sourceStatus: "extracted",
-    sources: [
-      {
-        kind: "citation",
-        url: "https://source.example/article",
-        title: "来源标题",
-        site: "source.example",
-        order: 1,
-        snippet: "摘要",
-        marker: "1",
-      },
-    ],
-    conversationUrl: "https://chat.deepseek.com/a/chat/s/test",
-    startedAt: "2026-10-26T01:00:00.000Z",
-    finishedAt: "2026-10-26T01:00:10.000Z",
-  });
-  store.close();
-  const rows = (await request("/results?platform=deepseek&status=succeeded"))
-    .data;
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].sources[0].title, "来源标题");
-  assert.equal(rows[0].answer_html, "<p>原始回答</p>");
-  const exported = (
-    await request("/export/results.json?questionId=" + questionId)
-  ).data;
-  assert.equal(exported.schemaVersion, 2);
-  assert.equal(exported.results[0].answer, '=原始回答\n中文,"引号"');
-  assert.equal(exported.batches[0].id, batch);
-  const csv = await (await fetch(base + "/export/answers.csv")).text();
-  assert.ok(csv.includes("'=原始回答"));
-  assert.ok(csv.includes('""引号""'));
-  assert.equal(
-    (await request("/questions/" + questionId, undefined, "DELETE")).status,
-    200,
-  );
-  assert.equal(
-    (await request("/questions")).data.some((q: any) => q.id === questionId),
-    false,
-  );
-  assert.equal(
-    (await request("/questions/" + questionId)).data.text,
-    "新问题甲",
-  );
-  assert.equal(
-    (await request("/results?questionId=" + questionId)).data.length,
-    1,
-  );
-});
-test("批次取消接口可在暂停状态直接调用，保留成功结果并立即开放开始操作", async () => {
-  const state = (await request("/state")).data;
-  assert.ok(state.controls);
-  const batch = state.batches[0].id;
-  const before = (await request("/results")).data;
-  assert.equal((await request(`/batches/${batch}/cancel`, {})).status, 200);
-  assert.equal((await request(`/batches/${batch}/cancel`, {})).status, 200);
-  const after = (await request("/state")).data;
-  assert.equal(after.activeBatch, null);
-  assert.equal(after.controls.start.enabled, true);
-  assert.equal(after.paused, false);
-  assert.deepEqual(
-    (await request("/results")).data.map(({ can_delete, ...t }: any) => t),
-    before.map(({ can_delete, ...t }: any) => t),
-  );
+test("deleting an active task fences a late capture and leaves the next task runnable",async () => {
+  let settle: (capture: Capture) => void = () => {};
+  let n=0;
+  const {data,libraries,queue}=setup(async () => ++n===1
+    ? new Promise<Capture>(resolve=>{settle=resolve;}) : capture());
+  try {
+    const l=libraries.save("A"); libraries.import(l,"一题\n二题");
+    const b=queue.create(l);
+    const first=data.taskRows(b).at(-1)!;
+    await queue.action(b,"start");
+    await until(()=>queue.current?.id===first.id);
+    await queue.remove([first.id]);
+    settle(capture("迟到结果"));
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    assert.equal(data.getResult(first.id),undefined);
+    assert.equal(data.results(b).length,1);
+    assert.equal(data.attempts(first.id).length,0);
+  } finally {
+    await queue.stop();
+    data.close();
+  }
 });
 
-test("批量删除API验证空列表与非法范围，成功后只移出问题库", async () => {
-  await request("/questions/import", {
-    format: "text",
-    content: "批量删除甲\n批量删除乙",
-  });
-  const questions = (await request("/questions")).data;
-  const ids = questions
-    .filter((q: any) => q.text.startsWith("批量删除"))
-    .map((q: any) => q.id);
-  assert.equal(ids.length, 2);
-  assert.equal(
-    (await request("/questions/bulk-delete", { questionIds: [] })).status,
-    400,
-  );
-  assert.equal(
-    (await request("/questions/bulk-delete", { questionIds: [ids[0], 999999] }))
-      .status,
-    404,
-  );
-  assert.equal((await request("/questions")).data.length, questions.length);
-  const result = await request("/questions/bulk-delete", {
-    questionIds: [...ids, ids[0]],
-  });
-  assert.equal(result.status, 200);
-  assert.equal(result.data.removed, 2);
-  assert.ok(
-    !(await request("/questions")).data.some((q: any) => ids.includes(q.id)),
-  );
-  assert.equal((await request("/questions/" + ids[0])).data.enabled, 0);
-  assert.equal(
-    (await request("/state")).data.version,
-    JSON.parse(
-      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    ).version,
-  );
-});
-test("采集记录批量删除API拒绝非法范围，并从详情、导出和最新结果移除", async () => {
-  const rows = (await request("/results")).data;
-  const task = rows[0];
-  assert.ok(task);
-  assert.equal(
-    (await request("/results/bulk-delete", { taskIds: [] })).status,
-    400,
-  );
-  assert.equal(
-    (await request("/results/bulk-delete", { taskIds: [task.id, 999999] }))
-      .status,
-    404,
-  );
-  assert.equal((await request("/results/" + task.id)).status, 200);
-  const count = (await request("/questions")).data.length;
-  assert.equal(
-    (await request("/results/bulk-delete", { taskIds: [task.id] })).data
-      .removed,
-    1,
-  );
-  assert.equal((await request("/results/" + task.id)).status, 404);
-  assert.equal((await request("/export/results.json")).data.results.length, 0);
-  assert.equal((await request("/questions")).data.length, count);
-});
-test("基线API配置重算历史、记录核对、分平台时间筛选、导出和删除联动", async () => {
-  const s = new Store(join(dir, "seegeo.sqlite"));
-  s.importQuestions([{ text: "品牌测试", group_name: "基线" }]);
-  const q = s.questions().find((q) => q.text === "品牌测试")!;
-  const b = s.createBatch("test", ["doubao"], [q.id]);
-  const t = s.tasks({ batchId: b })[0];
-  s.completeTask(t.id, {
-    answer: "1. 鑫君威\n2. 三棵树\n3. 嘉宝莉",
-    html: "<p>鑫君威</p>",
-    sources: [
-      {
-        kind: "citation",
-        url: "https://source.example/a",
-        site: "source.example",
-        title: "来源",
-        order: 1,
-        snippet: "",
-      },
-    ],
-    sourceStatus: "extracted",
-    mode: { search: "auto", thinking: false, searchTriggered: true },
-    model: null,
-    conversationUrl: "https://www.doubao.com/chat/123",
-    startedAt: "2026-10-26T01:00:00.000Z",
-    finishedAt: "2026-10-26T01:01:00.000Z",
-  });
-  s.db
-    .prepare(
-      "UPDATE batches SET finished_at=?,control_state='completed' WHERE id=?",
-    )
-    .run(new Date().toISOString(), b);
-  s.close();
-  assert.equal((await request("/baseline")).data.scope.answers, 1);
-  assert.equal(
-    (await request("/baseline?platform=deepseek")).data.scope.answers,
-    0,
-  );
-  assert.equal(
-    (await request("/baseline?from=2026-10-27T00:00:00Z")).data.scope.answers,
-    0,
-  );
-  const config = {
-    brands: [
-      { name: "鑫君威", aliases: ["XJW"] },
-      { name: "三棵树", aliases: [] },
-      { name: "嘉宝莉", aliases: [] },
-    ],
-  };
-  assert.equal(
-    (await request("/baseline/config", config, "PATCH")).status,
-    200,
-  );
-  const bad = await request(
-    "/baseline/config",
-    {
-      brands: [
-        { name: "甲", aliases: ["相同"] },
-        { name: "乙", aliases: ["相同"] },
-      ],
-    },
-    "PATCH",
-  );
-  assert.equal(bad.status, 400);
-  assert.equal(
-    (
-      await request(
-        `/baseline/reviews/${t.id}`,
-        {
-          target: "鑫君威",
-          sentiment: "positive",
-          top3: ["鑫君威", "三棵树"],
-          note: "人工核对",
-        },
-        "PUT",
-      )
-    ).status,
-    200,
-  );
-  let r = (await request("/baseline")).data;
-  assert.equal(r.sentiment.positive, 1);
-  assert.equal(r.brands[0].top3Rate, 1);
-  assert.equal(r.websites[0].share, 1);
-  await request(
-    "/baseline/config",
-    { brands: [{ name: "嘉宝莉", aliases: [] }, ...config.brands.slice(0, 2)] },
-    "PATCH",
-  );
-  r = (await request("/baseline/export")).data;
-  assert.equal(r.scope.target, "嘉宝莉");
-  assert.equal(r.sentiment.positive, 0);
-  assert.equal(r.sentiment.unreviewed, 1);
-  assert.equal(
-    (
-      await request(
-        `/baseline/reviews/${t.id}`,
-        { target: "鑫君威", sentiment: "negative" },
-        "PUT",
-      )
-    ).status,
-    400,
-  );
-  assert.equal(
-    (await request("/results/bulk-delete", { taskIds: [t.id] })).status,
-    200,
-  );
-  assert.equal((await request("/baseline")).data.scope.answers, 0);
-  const check = new Store(join(dir, "seegeo.sqlite"));
-  assert.equal(
-    check.db.prepare("SELECT count(*) count FROM baseline_reviews").get()!
-      .count,
-    0,
-  );
-  check.close();
-});
-test("恢复策略可配置并校验单次时限，状态接口返回当前策略", async () => {
-  assert.equal(
-    (
-      await request(
-        "/settings",
-        {
-          retryPolicy: {
-            totalSeconds: 300,
-            attemptSeconds: 120,
-            automaticRetries: 1,
-          },
-        },
-        "PATCH",
-      )
-    ).status,
-    200,
-  );
-  assert.equal((await request("/state")).data.retryPolicy.totalSeconds, 300);
-  assert.equal(
-    (
-      await request(
-        "/settings",
-        {
-          retryPolicy: {
-            totalSeconds: 60,
-            attemptSeconds: 120,
-            automaticRetries: 1,
-          },
-        },
-        "PATCH",
-      )
-    ).status,
-    400,
-  );
+test("v6 migration archives other platforms and retains paused Doubao snapshots", async () => {
+  const {Store}=await import("../server/store.js");
+  const {mkdtempSync,rmSync,readdirSync}=await import("node:fs");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const folder=mkdtempSync(join(tmpdir(),"seegeo-v7-"));
+  const path=join(folder,"seegeo.sqlite");
+  const old=new Store(path);
+  old.importQuestions([{text:"有分组",group_name:"A"},{text:"无分组"}]);
+  const batch=old.createBatch("manual");
+  const task=old.tasks({batchId:batch,platform:"doubao"})[0];
+  old.completeTask(task.id,capture());
+  old.close();
+  const data=new Data(path);
+  try {
+    assert.equal(data.one<{user_version:number}>("PRAGMA user_version")?.user_version,7);
+    assert.deepEqual(new Libraries(data).all().map(l=>l.name).sort(),["A","默认问题库"]);
+    assert.ok(readdirSync(join(folder,"backups")).some(name=>name.startsWith("before-v7")));
+    assert.equal(data.batchRows()[0].control_state,"paused");
+    assert.equal(data.taskRows(batch).length,2);
+    assert.equal(data.tasks({batchId:batch}).length,6);
+    assert.equal(data.getResult(task.id)?.answer,"正文");
+  } finally {
+    data.close();
+    rmSync(folder,{recursive:true,force:true});
+  }
 });

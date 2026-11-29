@@ -1,0 +1,106 @@
+let token;
+export async function api(path, method = "GET", body) {
+  if (method !== "GET" && !token) token = (await api("/state")).token;
+  const response = await fetch("/api" + path, {
+    method,
+    headers: { ...(token && { "X-Seegeo-Token": token }), ...(body !== undefined && { "Content-Type": "application/json" }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    if (response.status === 403) token = undefined;
+    throw new Error(data.error || "操作未完成");
+  }
+  return data;
+}
+
+export function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attributes)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (typeof value === "boolean") { if (value) node.setAttribute(key,""); }
+    else if (value != null) node.setAttribute(key,String(value));
+  }
+  node.append(...children.flat(Infinity).filter(x => x != null).map(x => x instanceof Node ? x : String(x)));
+  return node;
+}
+
+export function message(text, error = false) {
+  const node = document.querySelector(error ? "#error" : "#notice");
+  node.textContent = text;
+  node.hidden = !text;
+}
+
+export function button(text, action, className = "", disabled = false) {
+  return el("button",{class:className,disabled,onclick:async event => {
+    const node = event.currentTarget;
+    message("",true);
+    message("");
+    node.disabled = true;
+    try { await action(); }
+    catch (error) { message(error.message,true); }
+    finally { node.disabled = disabled; }
+  }},text);
+}
+
+export function select(items, value, change, label) {
+  const node = el("select",{"aria-label":label,onchange:event => change(event.target.value)},
+    items.map(([id,name]) => el("option",{value:id},name)));
+  node.value = String(value);
+  return node;
+}
+
+export function field(label, element) { return el("label",{class:"field"},label,element); }
+export function bar(...children) { return el("div",{class:"bar"},children); }
+export function empty(text) { return el("p",{class:"empty"},text); }
+export function table(headers, rows) {
+  return el("div",{class:"table-wrap"},el("table",{},
+    el("thead",{},el("tr",{},headers.map(h => el("th",{scope:"col"},h)))),
+    el("tbody",{},rows.map(row => el("tr",{},row.map(value => el("td",{},value)))))));
+}
+const clock = new Intl.DateTimeFormat("zh-CN",{ timeZone:"Asia/Shanghai", year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false });
+export const time = value => value ? clock.format(new Date(value)) : "—";
+const states = { draft:"待开始",queued:"等待执行",pending:"等待执行",running:"执行中",paused:"已暂停",waiting:"等待登录或验证",waiting_login:"等待登录",waiting_verification:"等待验证",succeeded:"采集成功",partial:"采集异常",failed:"采集异常",skipped:"采集异常",uncertain:"待核对",completed:"已完成",cancelled:"已取消" };
+export const status = value => states[value] || value || "—";
+export function link(url,text) {
+  try {
+    const parsed = new URL(url);
+    if (["http:","https:"].includes(parsed.protocol)) return el("a",{href:parsed.href,target:"_blank",rel:"noopener noreferrer"},text || parsed.href);
+  } catch {}
+  return document.createTextNode(text || "URL 缺失");
+}
+export function capture(r) {
+  const evidence = r.search ?? r.mode?.sourceEvidence;
+  const search = r.searchSources ?? r.sources?.filter(s => s.kind === "search") ?? [];
+  const cites = r.citations ?? r.sources?.filter(s => s.kind === "citation") ?? [];
+  const refs = items => items.length ? el("ol",{class:"sources"},items.map(s => el("li",{},
+    el("strong",{},s.title || "未显示标题"), s.marker ? " · " + s.marker : "", s.site ? " · " + s.site : "",
+    el("div",{},link(s.url)), s.issue ? el("small",{},s.issue) : null))) : null;
+  const groupRows = (evidence?.groups ?? []).map(g => [
+    String(g.group),g.keywords.join("、") || "—",String(g.reported),String(g.visible),String(g.resolved),
+    [g.issue,...g.missing.map(m => `${m.title || "资料 " + m.position}：URL 缺失`)].filter(Boolean).join("；") || "—",
+  ]);
+  const grouped = (evidence?.groups ?? []).flatMap(group => {
+    const byKeyword = new Map();
+    for (const source of search) {
+      for (const match of source.searchMatches ?? []) {
+        if (match.group !== group.group) continue;
+        const label = match.keywords.join("、") || "未展示关键词";
+        if (!byKeyword.has(label)) byKeyword.set(label,[]);
+        byKeyword.get(label).push({...source,title:match.title,marker:String(match.position)});
+      }
+    }
+    return [...byKeyword].map(([label,items]) => el("div",{},el("h4",{},label),refs(items)));
+  });
+  return el("article",{class:"capture"},
+    r.question ? el("h2",{},r.question) : null,
+    r.status ? el("p",{class:"muted"},[status(r.status),r.plannedAt && "原定 " + time(r.plannedAt),r.startedAt && "实际采集 " + time(r.startedAt),r.recapturedAt && "补采 " + time(r.recapturedAt)].filter(Boolean).join(" · ")) : null,
+    r.error ? el("p",{class:"warning"},r.error) : null,
+    r.conversationUrl ? link(r.conversationUrl,"打开豆包原对话") : null,
+    el("h3",{},"回答正文"),el("div",{class:"answer"},r.answer || "暂无正文"),
+    el("h3",{},"顶部工具与搜索"), ...(evidence?.tools ?? []).map(t => el("p",{class:"muted"},t)),
+    evidence?.issue ? el("p",{class:"warning"},evidence.issue) : null,
+    groupRows.length ? table(["组","关键词","报告","展示","解析","备注"],groupRows) : null,
+    grouped.length ? grouped : refs(search) ?? el("p",{class:"muted"},"暂无已提取的搜索资料"),
+    el("h3",{},"正文引用"),refs(cites) ?? el("p",{class:"muted"},r.sourceStatus === "none" || evidence?.citations === "none" ? "无引用" : "暂无已提取的引用"));
+}

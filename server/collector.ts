@@ -60,6 +60,21 @@ export async function checkAccess(page: Page) {
   if (await visible(page.getByRole("dialog").filter({ hasText: /登录|扫码/ })))
     throw new CollectorError("登录已失效，请在采集窗口重新登录", "login");
 }
+const doubaoReply = '[data-testid="receive_message"]';
+const doubaoBody = '[data-testid="message_text_content"]';
+
+function currentAnswer(page: Page, platform: Platform) {
+  return platform === "doubao"
+    ? page.locator(doubaoReply).last().locator(doubaoBody)
+    : page.locator(selectors[platform].answer).last();
+}
+async function answerText(answer: Locator) {
+  return (await answer.allInnerTexts()).filter(text => text.trim()).join("\n\n");
+}
+async function answerHtml(answer: Locator) {
+  return (await answer.evaluateAll(nodes => nodes.map(node => node.innerHTML))).join("\n");
+}
+
 export async function isComplete(page: Page, p: Platform): Promise<boolean> {
   if (await visible(page.locator(selectors[p].stop))) return false;
   if (p === "deepseek")
@@ -72,10 +87,8 @@ export async function isComplete(page: Page, p: Platform): Promise<boolean> {
     );
   if (p === "doubao")
     return (
-      (await page
-        .locator(selectors[p].answer)
-        .last()
-        .getAttribute("data-streaming")) === "false" &&
+      (await currentAnswer(page,p).evaluateAll(nodes =>
+        nodes.length > 0 && nodes.every(node => node.getAttribute("data-streaming") === "false"))) &&
       (await visible(
         page
           .locator('[data-testid="receive_message"]')
@@ -216,15 +229,16 @@ async function configureMode(
 }
 
 const doubaoSearchLabel = /^搜索\s*[\d０-９]+\s*个?关键词\s*[，,、]?\s*参考\s*([\d０-９]+)\s*篇资料$/u;
-const doubaoToolLabel = /^工具执行完成$/;
-const doubaoSearchLinks = "a[data-thinking-box-tool-call], button[data-thinking-box-tool-call]";
+const doubaoToolLabel = /^(?:工具执行(?:完成|成功)|已完成工具调用|已阅读内容|搜索(?:网页)?完成)$/;
+const doubaoSearchLinks = "[data-thinking-box-tool-call]";
 
 function doubaoDestination(href: string) {
   try {
     let url = new URL(href);
     if (url.hostname === "link.wtturl.cn") {
       const target = url.searchParams.get("target");
-      if (target) url = new URL(target);
+      if (!target) return "";
+      url = new URL(target);
     }
     return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
   } catch {
@@ -259,7 +273,8 @@ async function clickedDoubaoLink(page: Page, control: Locator) {
     const [redirectUrl, popup] = await Promise.all([redirect, popupResult]);
     try {
       if (!clicked) return "";
-      if (sameTabUrl || redirectUrl) return doubaoDestination(sameTabUrl || redirectUrl);
+      const direct = doubaoDestination(sameTabUrl || redirectUrl);
+      if (direct) return direct;
       if (!popup || popup.isClosed()) return "";
       await popup.waitForURL(url => /^https?:$/.test(url.protocol), { timeout, waitUntil: "commit" });
       return doubaoDestination(popup.url());
@@ -278,18 +293,21 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
   const tools = ai.getByText(doubaoToolLabel).filter({ visible: true });
   const duration = ai.getByText(doubaoDuration).filter({ visible: true });
   const keywords = ai.getByText(doubaoKeyword).filter({ visible: true });
-  const links = ai.locator(`${doubaoSearchLinks}, a[href], [role="link"]`).filter({ visible: true });
+  const links = ai.locator(`${doubaoSearchLinks}, a[href], [role="link"], button`).filter({ visible: true });
   const boundaries = ai.getByTestId("message_text_content").filter({ visible: true });
   const snapshot = async () => {
-    const visibleLinks = await links.elementHandles();
+    const [visibleLinks, headingNodes, toolNodes, keywordNodes] = await Promise.all(
+      [links,headings,tools,keywords].map(locator => locator.elementHandles()),
+    );
     try {
-      return await headings.or(links).or(keywords).or(tools).or(boundaries).evaluateAll((elements, { searchLabel, keywordLabel, cardSelector, visibleLinks }) => {
+      return await headings.or(links).or(keywords).or(tools).or(boundaries).evaluateAll((elements, { searchLabel, keywordLabel, cardSelector, visibleLinks, headingNodes, toolNodes, keywordNodes, toolLabel }) => {
         const pattern = new RegExp(searchLabel, "u");
         const keywordPattern = new RegExp(keywordLabel, "u");
+        const toolPattern = new RegExp(toolLabel, "u");
         const groups: {
           reported: number;
           keywords: string[];
-          cards: { linkIndex: number; href: string; title: string; position: number; keywords: string[] }[];
+          cards: { linkIndex: number; href: string; title: string; site: string; position: number; keywords: string[] }[];
         }[] = [];
         let active: typeof groups[number] | undefined;
         let pendingKeywords: string[] = [];
@@ -298,11 +316,13 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
         for (const element of elements) {
           const text = (element as HTMLElement).innerText?.trim() || "";
           const linkIndex = visibleLinks.indexOf(element);
-          if (linkIndex >= 0 && !pattern.test(text.normalize("NFKC")) && text !== "工具执行完成" && !keywordPattern.test(text)) {
+          if (linkIndex >= 0 && !element.matches(cardSelector) && element.parentElement?.closest(cardSelector)) continue;
+          if (linkIndex >= 0 && !pattern.test(text.normalize("NFKC")) && !toolPattern.test(text) && !keywordPattern.test(text)) {
             if (!active) continue;
             const number = text.match(/^([\d０-９]+)[.．、]\s*/u);
             if (!element.matches(cardSelector) && (pastBody || !((pendingKeywords.length || cardKeywords.length) && number))) continue;
-            const href = element.getAttribute("href")?.trim();
+            const anchor = element instanceof HTMLAnchorElement ? element : element.querySelector<HTMLAnchorElement>("a[href]");
+            const href = anchor?.getAttribute("href")?.trim();
             const position = Number(number?.[1]?.normalize("NFKC")) || active.cards.length + 1;
             if (pendingKeywords.length) {
               cardKeywords = pendingKeywords;
@@ -310,24 +330,25 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
             }
             active.cards.push({
               linkIndex,
-              href: href && !href.startsWith("#") && element instanceof HTMLAnchorElement ? element.href : "",
-              title: text.slice(number?.[0].length ?? 0),
+              href: href && !href.startsWith("#") ? anchor?.href ?? "" : "",
+              title: element.getAttribute("title") || text.slice(number?.[0].length ?? 0),
+              site: element.getAttribute("data-site") || "",
               position,
               keywords: cardKeywords,
             });
           } else if (element.matches('[data-testid="message_text_content"]')) {
             pastBody = true;
-          } else if (text === "工具执行完成") {
+          } else if (toolNodes.includes(element)) {
             active = undefined;
           } else {
             const reported = Number(text.normalize("NFKC").match(pattern)?.[1]);
-            if (Number.isFinite(reported)) {
+            if (headingNodes.includes(element) && Number.isFinite(reported)) {
               active = { reported, keywords: [], cards: [] };
               groups.push(active);
               pendingKeywords = [];
               cardKeywords = [];
               pastBody = false;
-            } else if (active && keywordPattern.test(text)) {
+            } else if (active && keywordNodes.includes(element) && keywordPattern.test(text)) {
               const keyword = text.slice(1, -1).trim();
               if (!active.keywords.includes(keyword)) active.keywords.push(keyword);
               if (!pendingKeywords.includes(keyword)) pendingKeywords.push(keyword);
@@ -335,16 +356,21 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
           }
         }
         return groups;
-      }, { searchLabel: doubaoSearchLabel.source, keywordLabel: doubaoKeyword.source, cardSelector: doubaoSearchLinks, visibleLinks });
+      }, { searchLabel: doubaoSearchLabel.source, keywordLabel: doubaoKeyword.source, cardSelector: doubaoSearchLinks, visibleLinks, headingNodes, toolNodes, keywordNodes, toolLabel: doubaoToolLabel.source });
     } finally {
-      await Promise.all(visibleLinks.map(link => link.dispose()));
+      await Promise.all([...visibleLinks,...headingNodes,...toolNodes,...keywordNodes].map(handle => handle.dispose()));
     }
   };
 
   let issue: string | undefined;
+  const open = async (label: Locator) => {
+    const clickable = label.locator('xpath=ancestor-or-self::*[contains(@class,"group/thinking-title") or self::button or @role="button"][1]');
+    const target = (await clickable.count()) ? clickable : label;
+    if (await target.getAttribute("aria-expanded", {timeout:2000}) !== "true")
+      await target.click({ timeout: 2500 });
+  };
   const expand = async (control: Locator, revealed: Locator) => {
-    if ((await control.evaluate(el => el.closest("[aria-expanded]")?.getAttribute("aria-expanded"), undefined, { timeout: 2000 })) !== "true")
-      await control.click({ timeout: 2000 });
+    await open(control);
     await revealed.first().waitFor({ state: "visible", timeout: 2500 });
   };
   if (!(await headings.count()) && !(await tools.count()) && (await duration.count())) {
@@ -355,11 +381,10 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
     }
   }
   if (!(await headings.count()) && (await tools.count())) {
-    try {
-      await expand(tools.first(), headings);
-    } catch {
-      issue = "未确认是否有来源：工具面板未显示可识别的搜索组。";
+    for (let index = 0, count = await tools.count(); index < count && !(await headings.count()); index++) {
+      await expand(tools.nth(index), headings).catch(() => {});
     }
+    if (!(await headings.count())) issue = "未确认是否有来源：工具面板未显示可识别的搜索组。";
   }
 
   const groups = await snapshot();
@@ -370,9 +395,7 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
     let groupIssue: string | undefined;
     if (group.reported && !current.cards.length) {
       try {
-        const heading = headings.nth(index);
-        if ((await heading.evaluate(el => el.closest("[aria-expanded]")?.getAttribute("aria-expanded"), undefined, { timeout: 2000 })) !== "true")
-          await heading.click({ timeout: 2000 });
+        await open(headings.nth(index));
         const deadline = Date.now() + 2500;
         do {
           current = (await snapshot())[index] || group;
@@ -397,7 +420,7 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
       let url = doubaoDestination(card.href);
       if (!url && card.title) url = await clickedDoubaoLink(page, links.nth(card.linkIndex));
       if (!url || !card.title) {
-        entry.missing.push({ position: card.position, title: card.title, keywords: card.keywords });
+        entry.missing.push({ position: card.position, title: card.title, ...(card.site ? {site:card.site} : {}), keywords: card.keywords });
         continue;
       }
       entry.resolved++;
@@ -408,12 +431,13 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
       } else {
         sources.set(url, {
           kind: "search", url, title: card.title, marker: String(card.position),
-          site: new URL(url).hostname, snippet: "", order: sources.size + 1,
+          site: card.site || new URL(url).hostname, snippet: "", order: sources.size + 1,
           searchMatches: [match],
         });
       }
     }
     if (current.cards.length > group.reported) entry.issue ||= "展示资料数超过平台报告数";
+    if (current.cards.length < group.reported) entry.issue ||= "展示资料数少于平台报告数";
     evidence.push(entry);
   }
   return {
@@ -421,9 +445,67 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
     reported: groups.reduce((sum, group) => sum + group.reported, 0),
     visibleCount: evidence.reduce((sum, group) => sum + group.visible, 0),
     groups: evidence,
+    tools: [...new Set(await tools.or(duration).allInnerTexts())],
     issue,
     failed: !!issue || evidence.some(group => group.issue || group.missing.length),
   };
+}
+
+async function doubaoCitations(page: Page, answer: Locator): Promise<Source[]> {
+  const chips = answer.locator([
+    '[data-testid*="citation"]', '[data-testid*="reference"]',
+    '[data-citation-index]', '[data-source-index]', '[data-citation-url]',
+    '[aria-label^="引用来源"]', 'span[class*="container-sWvQla"]',
+  ].join(", ")).filter({ visible: true });
+  const sources: Source[] = [];
+  for (let i = 0, count = await chips.count(); i < count; i++) {
+    const chip = chips.nth(i);
+    const raw = (await chip.innerText({ timeout: 1200 }).catch(() => "")).trim();
+    const marker = await chip.getAttribute("data-citation-index").catch(() => null)
+      ?? await chip.getAttribute("data-source-index").catch(() => null)
+      ?? raw.match(/^\[?(\d+)\]?$/)?.[1];
+    const passage = await chip.locator("..").innerText({ timeout: 1500 }).catch(() => "");
+    const result: Source = { kind: "citation", presentation: "card", url: "", title: raw,
+      site: "", marker, passage, order: i + 1, snippet: "" };
+    try {
+      const direct = await chip.evaluate(el => el.getAttribute("data-citation-url")
+        ?? (el instanceof HTMLAnchorElement ? el.href : el.querySelector("a[href]")?.getAttribute("href")));
+      result.url = doubaoDestination(direct ?? "");
+      if (!result.url) {
+        await page.keyboard.press("Escape");
+        await chip.hover({ timeout: 1800 }).catch(() => {});
+        const pop = page.locator('.semi-popover-wrapper-show[role="tooltip"], [data-testid*="citation-popover"], [role="tooltip"]:has(a)').filter({ visible: true }).last();
+        if (!(await pop.waitFor({ state: "visible", timeout: 800 }).then(() => true).catch(() => false)))
+          await chip.click({ timeout: 1800 });
+        await pop.waitFor({ state: "visible", timeout: 2500 });
+        const title = pop.locator('[class^="title-"], [data-testid*="title"], a[href]').first();
+        result.title = await title.innerText({ timeout: 1500 }).catch(() => raw);
+        result.site = await pop.locator('[class*="footer-website-"], [data-testid*="site"]').first().innerText({ timeout: 600 }).catch(() => "");
+        const href = await title.getAttribute("href", { timeout: 700 }).catch(() => null);
+        result.url = doubaoDestination(href ?? "") || await clickedDoubaoLink(page,title);
+      }
+    } catch {
+      // Keep visible metadata when a card cannot be opened or has no usable URL.
+    }
+    if (result.url) result.site ||= new URL(result.url).hostname;
+    else result.issue = "正文引用 URL 缺失";
+    sources.push(result);
+  }
+  // Some replies cite an explicit page URL as a rendered Markdown link.
+  const inline = await answer.locator("a[href]").evaluateAll(anchors => anchors.flatMap(el => {
+    const link = el as HTMLAnchorElement;
+    const label = link.innerText.trim();
+    const passage = link.closest("p,li")?.textContent?.trim() ?? "";
+    if (!/^https?:\/\//i.test(label) && !/^(?:来源|出处|原文|参考(?:资料|链接)?)[：:]/u.test(passage)) return [];
+    return [{ href: link.href, label, passage }];
+  }));
+  for (const item of inline) {
+    const url = doubaoDestination(item.href);
+    if (!url || sources.some(source => source.url === url && source.passage === item.passage)) continue;
+    sources.push({kind:"citation",presentation:"inline-link",url,title:item.label,site:new URL(url).hostname,
+      order:sources.length+1,snippet:"",passage:item.passage});
+  }
+  return sources;
 }
 
 /** Only links in the current answer or explicitly opened source panel are eligible. */
@@ -521,50 +603,16 @@ export async function extractSources(
     };
   }
   if (p === "doubao") {
-    const ai = answer.locator('xpath=ancestor::*[@data-testid="receive_message"][1]');
+    const ai = answer.locator('xpath=ancestor::*[@data-testid="receive_message"][1]').first();
     const thread = page.getByTestId("message-list");
     const singleTurn = await page.locator(selectors.doubao.human).count() === 1 && await thread.count() === 1;
     const search = await doubaoSearchGroups(page, doubaoScope ?? (singleTurn ? thread : ai));
     sources.push(...search.sources);
-    // Inline Doubao source chips have no URL attributes. Their popovers are inspected separately.
-    const chips = answer.locator('span[class*="container-sWvQla"]');
-    let unresolved = false;
-    for (let i = 0; i < (await chips.count()); i++) {
-      await page.mouse.click(5, 5);
-      await page.waitForTimeout(500);
-      await chips.nth(i).hover();
-      await page.waitForTimeout(700);
-      const pop = page
-        .locator('.semi-popover-wrapper-show[role="tooltip"]')
-        .last();
-      try {
-        if (!(await visible(pop))) await chips.nth(i).click();
-        await pop.waitFor({ state: "visible", timeout: 3000 });
-        await page.waitForTimeout(400);
-        const title = await pop.locator('[class^="title-"]').innerText();
-        const site = await pop
-          .locator('[class*="footer-website-"]')
-          .innerText()
-          .catch(() => "");
-        const url = await clickedDoubaoLink(page, pop.locator('[class^="title-"]'));
-        if (!url) throw new Error("来源链接未公开");
-        const passage = await chips.nth(i).locator("..").innerText();
-        if (!sources.some((s) => s.kind === "citation" && s.url === url))
-          sources.push({
-            url,
-            title,
-            site,
-            snippet: "",
-            marker: search.groups.length === 1 ? search.sources.find(source => source.url === url)?.marker : undefined,
-            kind: "citation",
-            order: sources.filter((s) => s.kind === "citation").length + 1,
-            passage,
-          });
-      } catch {
-        unresolved = true;
-      }
-    }
-    const issue = search.issue || (!search.groups.length && !sources.length && !unresolved
+    const citations = await doubaoCitations(page, ai.locator(doubaoBody));
+    sources.push(...citations);
+    const unresolved = citations.some(source => !source.url);
+    const explicitEmpty = await visible(ai.getByText(/^(?:未联网搜索|未使用搜索|未引用任何来源)$/));
+    const issue = search.issue || (!explicitEmpty && !search.groups.length && !sources.length && !unresolved
       ? "未确认是否有来源：未识别到搜索资料或正文引用。" : undefined);
     return {
       sources,
@@ -572,6 +620,7 @@ export async function extractSources(
       searched: search.groups.length || sources.length || unresolved ? true : null,
       evidence: {
         reported: search.reported,
+        tools: search.tools,
         visible: search.visibleCount,
         ...(search.groups.length ? { groups: search.groups } : {}),
         ...(issue ? { issue } : {}),
@@ -783,7 +832,7 @@ export async function collect(
     submitted = true;
     await input.press("Enter");
     onPhase("submitted");
-    const answer = page.locator(selectors[p].answer).last();
+    const answer = currentAnswer(page,p);
     let previous = "",
       stable = 0,
       userConfirmed = false;
@@ -791,7 +840,7 @@ export async function collect(
     while (Date.now() < deadline) {
       abort();
       await checkAccess(page);
-      const text = await answer.innerText({ timeout: 1000 }).catch(() => "");
+      const text = await answerText(answer).catch(() => "");
       const generating =
         (await visible(page.locator(selectors[p].stop))) ||
         (p === "yuanbao" &&
@@ -844,7 +893,7 @@ export async function collect(
         { answer: previous, conversationUrl: page.url(), ...mode },
       );
     onPhase("extracting");
-    const html = await answer.innerHTML();
+    const html = await answerHtml(answer);
     const extracted = await extractSources(page, p, answer).catch(() => ({
       sources: [] as Source[],
       status: "failed" as const,
@@ -899,9 +948,8 @@ export async function recoverExisting(
       throw new CollectorError("原会话恢复已中断", "cancelled", true);
     await checkAccess(page);
     let humans = await page.locator(selectors[p].human).allInnerTexts();
-    confirmed = humans.some(
-      (t) => normalizeQuestion(t) === normalizeQuestion(question),
-    );
+    const eligible = p === "doubao" ? humans.slice(-1) : humans;
+    confirmed = eligible.some(t => normalizeQuestion(t) === normalizeQuestion(question));
     if (confirmed) break;
     if (p === "doubao") {
       const list = page.locator('[data-testid="message-list"]');
@@ -922,7 +970,7 @@ export async function recoverExisting(
       "uncertain",
       true,
     );
-  const answer = page.locator(selectors[p].answer).last();
+  const answer = currentAnswer(page,p);
   const deadline = Date.now() + timeoutMs;
   let text = "",
     previous = "",
@@ -932,7 +980,7 @@ export async function recoverExisting(
       throw new CollectorError("原会话恢复已中断", "cancelled", true);
     await checkAccess(page);
     if (await answer.count()) {
-      text = await answer.innerText();
+      text = await answerText(answer);
       const complete = await isComplete(page, p);
       if (
         complete &&
@@ -958,7 +1006,7 @@ export async function recoverExisting(
   }));
   return {
     answer: text,
-    html: await answer.innerHTML(),
+    html: await answerHtml(answer),
     sources: extracted.sources,
     sourceStatus: extracted.status,
     mode: { ...mode, searchTriggered: extracted.searched, ...("evidence" in extracted && extracted.evidence ? { sourceEvidence: extracted.evidence } : {}) },
@@ -971,7 +1019,7 @@ export async function recoverExisting(
 
 /** Locate the archived reply in the original conversation without sending another question. */
 export async function readArchivedDoubaoSources(page: Page, task: Task) {
-  const answers = page.locator(selectors.doubao.answer);
+  const answers = page.locator(doubaoReply);
   const messages = page.locator(selectors.doubao.human).or(answers);
   const originalUrl = new URL(task.conversation_url!);
   const deadline = Date.now() + 12000;
@@ -980,25 +1028,30 @@ export async function readArchivedDoubaoSources(page: Page, task: Task) {
     const currentUrl = new URL(page.url());
     if (currentUrl.origin !== originalUrl.origin || currentUrl.pathname !== originalUrl.pathname)
       throw new Error("未能打开保存的豆包原会话");
-    const turns = await messages.evaluateAll((elements, humanSelector) =>
-      elements.map(el => ({
-        human: el.matches(humanSelector),
-        text: (el as HTMLElement).innerText,
-      })), selectors.doubao.human);
+    const turns = await messages.evaluateAll((elements, {humanSelector,bodySelector}) =>
+      elements.map(el => {
+        const human = el.matches(humanSelector);
+        const parts = human ? [(el as HTMLElement).innerText]
+          : [...el.querySelectorAll<HTMLElement>(bodySelector)].map(part => part.innerText).filter(text => text.trim());
+        return {human,parts};
+      }), {humanSelector:selectors.doubao.human,bodySelector:doubaoBody});
     let question = "";
     let answerIndex = 0;
     const matching: number[] = [];
     for (const turn of turns) {
-      if (turn.human) question = normalizeQuestion(turn.text);
+      if (turn.human) question = normalizeQuestion(turn.parts.join(""));
       else {
+        const prior = normalizeQuestion(task.answer!);
         if (question === normalizeQuestion(task.question_text) &&
-            normalizeQuestion(turn.text) === normalizeQuestion(task.answer!)) matching.push(answerIndex);
+            (normalizeQuestion(turn.parts.join("")) === prior || normalizeQuestion(turn.parts.at(-1) ?? "") === prior)) matching.push(answerIndex);
         answerIndex++;
       }
     }
     if (matching.length > 1) throw new Error("原会话中存在多个相同回答，无法唯一核对");
-    if (matching.length === 1 && !(await visible(page.locator(selectors.doubao.stop))))
-      return extractSources(page, "doubao", answers.nth(matching[0]));
+    if (matching.length === 1 && !(await visible(page.locator(selectors.doubao.stop)))) {
+      const answer = answers.nth(matching[0]).locator(doubaoBody);
+      return { ...(await extractSources(page, "doubao", answer)), answer:await answerText(answer), html:await answerHtml(answer) };
+    }
     await page.waitForTimeout(300);
   } while (Date.now() < deadline);
   throw new Error("无法在原会话中核对这条已保存的回答");

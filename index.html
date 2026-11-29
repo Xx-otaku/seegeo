@@ -1,2 +1,27 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="theme-color" content="#143d36"/><title>seegeo · 问题监测</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f0f0f2">
+  <title>SeeGeo</title>
+</head>
+<body>
+  <aside>
+    <div class="wordmark">SeeGeo</div>
+    <nav aria-label="模块">
+      <a href="#libraries">问题库</a>
+      <a href="#tasks">任务和调度</a>
+      <a href="#doubao">豆包采集</a>
+      <a href="#data">数据存储</a>
+    </nav>
+  </aside>
+  <main>
+    <header><h1></h1></header>
+    <div id="error" role="alert" hidden></div>
+    <div id="notice" role="status" hidden></div>
+    <div id="content"></div>
+  </main>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

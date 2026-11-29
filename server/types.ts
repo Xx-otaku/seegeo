@@ -24,7 +24,7 @@ export interface SearchGroupEvidence {
   reported: number;
   visible: number;
   resolved: number;
-  missing: { position: number; title: string; keywords?: string[] }[];
+  missing: { position: number; title: string; site?: string; keywords?: string[] }[];
   issue?: string;
 }
 export interface SourceEvidence {
@@ -32,6 +32,7 @@ export interface SourceEvidence {
   visible: number;
   citations: "none" | "present" | "unresolved";
   groups?: SearchGroupEvidence[];
+  tools?: string[];
   issue?: string;
 }
 export interface Source {
@@ -42,6 +43,8 @@ export interface Source {
   order: number;
   snippet: string;
   marker?: string;
+  issue?: string;
+  presentation?: "card" | "inline-link";
   passage?: string;
   searchMatches?: { group: number; keywords: string[]; position: number; title: string }[];
 }
