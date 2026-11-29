@@ -29,7 +29,14 @@ async function until(check: () => boolean) {
   assert.ok(check(),"期望状态未出现");
 }
 test("API isolates libraries, snapshots questions and exports matched XLSX/JSON records", async () => {
-  const {data,libraries,queue} = setup();
+  const {data,libraries,queue} = setup(async () => {
+    const result = capture();
+    result.sources.push(
+      {kind:"search",url:"https://example.org/search",site:"example.org",title:"搜索资料",snippet:"",order:1},
+      {kind:"citation",url:"https://example.org/second-reference",site:"example.org",title:"另一条正文引用",snippet:"",order:2},
+    );
+    return result;
+  });
   const app = await appFor(data,libraries,queue,4317,false);
   const host = "127.0.0.1:4317";
   const state = await app.inject({url:"/api/state",headers:{host}});
@@ -53,11 +60,25 @@ test("API isolates libraries, snapshots questions and exports matched XLSX/JSON 
     await until(() => data.batchRows()[0].control_state === "completed");
     const result = (await send(`/api/export/results.json?batchId=${batch}`)).json();
     assert.equal(result.records[1].question,"同一个问题");
+    assert.deepEqual(result.records[1].sources.map((s: {kind:string;url:string}) => [s.kind,s.url]),[
+      ["citation","https://example.org/story"], ["search","https://example.org/search"],
+      ["citation","https://example.org/second-reference"],
+    ]);
     assert.equal(result.records[1].citations[0].url,"https://example.org/story");
+    assert.equal(result.records[1].searchSources[0].url,"https://example.org/search");
     const response = await send(`/api/export/results.xlsx?batchId=${batch}`);
     const book = new ExcelJS.Workbook();
     await book.xlsx.load(response.rawPayload as unknown as ExcelJS.Buffer);
-    assert.equal(book.getWorksheet("信源")?.getRow(3).getCell(1).value,result.records[1].taskId);
+    const answers = book.getWorksheet("回答")!;
+    assert.equal(answers.getRow(1).getCell(8).text,"正文引用 URL");
+    assert.equal(answers.getRow(3).getCell(8).text,"https://example.org/story\nhttps://example.org/second-reference");
+    assert.equal(answers.getRow(3).getCell(9).text,"https://example.org/search");
+    const sources = book.getWorksheet("信源")!;
+    assert.deepEqual([5,6,7].map(i => [sources.getRow(i).getCell(1).value,sources.getRow(i).getCell(7).text]),[
+      [result.records[1].taskId,"https://example.org/search"],
+      [result.records[1].taskId,"https://example.org/story"],
+      [result.records[1].taskId,"https://example.org/second-reference"],
+    ]);
     await send(`/api/libraries/${a}`,"DELETE");
     assert.equal(data.results(batch).length,2);
     await send("/api/tasks/delete","POST",{ids:[initial[0].id]});

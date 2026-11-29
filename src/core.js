@@ -76,11 +76,16 @@ export function capture(r) {
   const refs = items => items.length ? el("ol",{class:"sources"},items.map(s => el("li",{},
     el("strong",{},s.title || "未显示标题"), s.marker ? " · " + s.marker : "", s.site ? " · " + s.site : "",
     el("div",{},link(s.url)), s.issue ? el("small",{},s.issue) : null))) : null;
-  const groupRows = (evidence?.groups ?? []).map(g => [
+  const groups = evidence?.groups ?? [];
+  const resolved = groups.reduce((count, group) => count + group.resolved, 0);
+  const searchSummary = groups.length ? (resolved === evidence.visible
+    ? `豆包报告 ${evidence.reported} 篇，网页可见并已采集 ${resolved} 条`
+    : `豆包报告 ${evidence.reported} 篇，网页可见 ${evidence.visible} 条，已采集 ${resolved} 条`) : "";
+  const groupRows = groups.map(g => [
     String(g.group),g.keywords.join("、") || "—",String(g.reported),String(g.visible),String(g.resolved),
     [g.issue,...g.missing.map(m => `${m.title || "资料 " + m.position}：URL 缺失`)].filter(Boolean).join("；") || "—",
   ]);
-  const grouped = (evidence?.groups ?? []).flatMap(group => {
+  const grouped = groups.flatMap(group => {
     const byKeyword = new Map();
     for (const source of search) {
       for (const match of source.searchMatches ?? []) {
@@ -96,6 +101,7 @@ export function capture(r) {
     r.question ? el("h2",{},r.question) : null,
     r.status ? el("p",{class:"muted"},[status(r.status),r.plannedAt && "原定 " + time(r.plannedAt),r.startedAt && "实际采集 " + time(r.startedAt),r.recapturedAt && "补采 " + time(r.recapturedAt)].filter(Boolean).join(" · ")) : null,
     r.error ? el("p",{class:"warning"},r.error) : null,
+    searchSummary ? el("p",{class:"muted"},searchSummary) : null,
     r.conversationUrl ? link(r.conversationUrl,"打开豆包原对话") : null,
     el("h3",{},"回答正文"),el("div",{class:"answer"},r.answer || "暂无正文"),
     el("h3",{},"顶部工具与搜索"), ...(evidence?.tools ?? []).map(t => el("p",{class:"muted"},t)),

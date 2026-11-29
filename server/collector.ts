@@ -393,9 +393,9 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
   for (const [index, group] of groups.entries()) {
     let current = (await snapshot())[index] || group;
     let groupIssue: string | undefined;
-    if (group.reported && !current.cards.length) {
+    if (current.cards.length < group.reported) {
       try {
-        await open(headings.nth(index));
+        if (!current.cards.length) await open(headings.nth(index));
         const deadline = Date.now() + 2500;
         do {
           current = (await snapshot())[index] || group;
@@ -418,8 +418,8 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
         entry.issue ||= "资料编号不连续";
       lastPosition.set(card.keywords, card.position);
       let url = doubaoDestination(card.href);
-      if (!url && card.title) url = await clickedDoubaoLink(page, links.nth(card.linkIndex));
-      if (!url || !card.title) {
+      if (!url) url = await clickedDoubaoLink(page, links.nth(card.linkIndex));
+      if (!url) {
         entry.missing.push({ position: card.position, title: card.title, ...(card.site ? {site:card.site} : {}), keywords: card.keywords });
         continue;
       }
@@ -437,7 +437,6 @@ async function doubaoSearchGroups(page: Page, ai: Locator) {
       }
     }
     if (current.cards.length > group.reported) entry.issue ||= "展示资料数超过平台报告数";
-    if (current.cards.length < group.reported) entry.issue ||= "展示资料数少于平台报告数";
     evidence.push(entry);
   }
   return {

@@ -19,8 +19,14 @@ test("browser follows all four modules from import to source export", {timeout:3
   const data=new Data(":memory:");
   const libraries=new Libraries(data);
   const collect=async ():Promise<Capture>=>({
-    answer:"示例正文",html:"",mode:defaultMode,model:null,sourceStatus:"extracted",
-    sources:[{kind:"citation",url:"https://example.org/1",order:1,site:"example.org",snippet:"",title:"示例来源"}],
+    answer:"示例正文",html:"",model:null,sourceStatus:"extracted",
+    mode:{...defaultMode,sourceEvidence:{reported:3,visible:1,citations:"present",groups:[
+      {group:1,keywords:["示例"],reported:3,visible:1,resolved:1,missing:[]},
+    ]}},
+    sources:[
+      {kind:"search",url:"https://example.org/search",order:1,site:"example.org",snippet:"",title:"搜索资料"},
+      {kind:"citation",url:"https://example.org/1",order:1,site:"example.org",snippet:"",title:"示例来源"},
+    ],
     conversationUrl:"https://www.doubao.com/chat/example",
     startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),
   });
@@ -46,6 +52,10 @@ test("browser follows all four modules from import to source export", {timeout:3
     await page.getByRole("link",{name:"数据存储"}).click();
     await page.getByRole("button",{name:"第一题"}).click();
     await page.getByText("示例正文").waitFor();
+    await page.getByText("豆包报告 3 篇，网页可见并已采集 1 条",{exact:true}).waitFor();
+    const task=data.taskRows().find(row=>row.question_text==="第一题");
+    assert.equal(task?.status,"succeeded");
+    assert.equal(task?.attempts,1);
     assert.equal(await page.getByRole("link",{name:"https://example.org/1"}).getAttribute("href"),"https://example.org/1");
     assert.match((await page.getByRole("link",{name:"导出 JSON"}).getAttribute("href")) || "",/results\.json\?batchId=/);
   } finally {

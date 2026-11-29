@@ -89,9 +89,10 @@ test("question ownership ignores only rendering whitespace, never missing or cha
 test("Doubao stores the complete visible list and distinguishes reported total from visible references", async () => {
   await page.setContent(`<div data-testid="receive_message"><div>搜索 2 个关键词，参考 3 篇资料</div><div data-testid="message_text_content">回答正文没有引用。</div><a data-thinking-box-tool-call href="https://one.example/a">1.第一篇</a><a data-thinking-box-tool-call href="https://two.example/b">2.第二篇</a></div>`);
   const result = await extractSources(page, "doubao", page.locator('[data-testid="message_text_content"]'));
-  assert.equal(result.status, "failed");
+  assert.equal(result.status, "extracted");
   assert.equal(result.evidence?.reported, 3);
   assert.equal(result.evidence?.visible, 2);
+  assert.equal(result.evidence?.groups?.[0].resolved, 2);
   assert.equal(result.sources.length, 2);
 });
 
@@ -148,7 +149,7 @@ test("Doubao expands nested search groups, collecting each accordion section bef
       }
     </script>`);
   const result = await extractSources(page, "doubao", page.getByTestId("message_text_content"));
-  assert.equal(result.status, "failed");
+  assert.equal(result.status, "extracted");
   assert.equal(result.searched, true);
   assert.deepEqual(result.evidence?.groups?.map(g => [g.reported, g.visible, g.resolved]), [[3, 2, 2], [2, 2, 2]]);
   assert.deepEqual(result.sources[1].searchMatches?.map(m => m.keywords), [["外墙推荐"], ["品牌报价", "施工门店"]]);

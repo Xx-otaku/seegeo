@@ -73,7 +73,8 @@ export class Data extends Store {
       questionVersion: row.question_version, answer: row.answer, conversationUrl: row.conversation_url,
       startedAt: row.started_at, finishedAt: row.finished_at, recapturedAt: extra?.recaptured_at,
       status: row.status, sourceStatus: row.source_status, error: row.error, model: row.model,
-      search: row.mode?.sourceEvidence ?? null, searchSources: row.sources.filter(s => s.kind === "search"),
+      search: row.mode?.sourceEvidence ?? null, sources: row.sources,
+      searchSources: row.sources.filter(s => s.kind === "search"),
       citations: row.sources.filter(s => s.kind === "citation"),
     };
   }
@@ -86,17 +87,40 @@ export async function workbook(records: ReturnType<Data["results"]>) {
   const book = new ExcelJS.Workbook();
   const answers = book.addWorksheet("回答");
   const sources = book.addWorksheet("信源");
-  answers.addRow(["任务 ID","批次 ID","问题库","原计划时间","批次开始时间","问题","正文","会话","采集开始","采集结束","补采时间","状态","来源状态","异常"]);
+  answers.addRow(["任务 ID","批次 ID","问题库","原计划时间","批次开始时间","问题","正文","正文引用 URL","顶部搜索 URL","会话","采集开始","采集结束","补采时间","状态","来源状态","异常"]);
   sources.addRow(["任务 ID","类别","分组/编号","关键词","标题","网站","URL","异常","呈现方式"]);
+  const header = answers.getRow(1);
+  const continuationColumns = new Map<string, number>();
+  const writeText = (row: ExcelJS.Row, column: number, text: string, isUrlList = false) => {
+    const characters = Array.from(text);
+    const label = header.getCell(column).text;
+    for (let offset = 0, part = 0; offset < characters.length; part++) {
+      // An Excel cell can store 32,767 UTF-16 units. Keep URL lists on full lines when possible.
+      let end = Math.min(offset + 16000, characters.length);
+      if (isUrlList && end < characters.length) {
+        const newline = characters.lastIndexOf("\n",end - 1);
+        if (newline > offset) end = newline + 1;
+      }
+      let target = column;
+      if (part) {
+        const continuation = `${label}续 ${part}`;
+        target = continuationColumns.get(continuation) ?? header.cellCount + 1;
+        continuationColumns.set(continuation,target);
+        header.getCell(target).value = continuation;
+      }
+      const cell = row.getCell(target);
+      const chunk = characters.slice(offset,end).join("");
+      cell.value = isUrlList ? chunk.trimEnd() : chunk;
+      if (isUrlList) cell.alignment = { vertical: "top", wrapText: true };
+      offset = end;
+    }
+  };
   for (const r of records) {
     const row = answers.addRow([r.taskId,r.batchId,r.library,r.plannedAt,r.batchStartedAt,r.question,
-      null,r.conversationUrl,r.startedAt,r.finishedAt,r.recapturedAt,r.status,r.sourceStatus,r.error]);
-    const characters = Array.from(r.answer ?? "");
-    for (let i = 0; i < characters.length; i += 16000) {
-      const column = i === 0 ? 7 : 14 + i / 16000;
-      if (i) answers.getRow(1).getCell(column).value = `正文续 ${i / 16000}`;
-      row.getCell(column).value = characters.slice(i,i+16000).join("");
-    }
+      null,null,null,r.conversationUrl,r.startedAt,r.finishedAt,r.recapturedAt,r.status,r.sourceStatus,r.error]);
+    writeText(row,7,r.answer ?? "");
+    writeText(row,8,r.citations.map(s => s.url).filter(Boolean).join("\n"),true);
+    writeText(row,9,r.searchSources.map(s => s.url).filter(Boolean).join("\n"),true);
     for (const s of [...r.searchSources,...r.citations]) {
       const matches = s.searchMatches?.length ? s.searchMatches : [{ group: "", keywords: [], position: s.marker ?? "", title: s.title }];
       for (const m of matches) sources.addRow([r.taskId,s.kind === "search" ? "顶部搜索" : "正文引用",
@@ -113,7 +137,8 @@ export async function workbook(records: ReturnType<Data["results"]>) {
     sheet.getRow(1).font = { bold: true };
     sheet.columns.forEach(c => { c.width = 22; });
   }
-  answers.getColumn(7).width = 64;
+  for (const [number, cell] of [[7,64],[8,62],[9,62]]) answers.getColumn(number).width = cell;
+  for (const [label, number] of continuationColumns) answers.getColumn(number).width = label.startsWith("正文续") ? 64 : 62;
   sources.getColumn(7).width = 65;
   return book.xlsx.writeBuffer();
 }
