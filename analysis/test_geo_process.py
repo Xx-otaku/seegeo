@@ -13,6 +13,103 @@ import geo_process as geo
 
 
 class ExportTest(unittest.TestCase):
+    def test_subsheet_review_and_progress_from_repeated_cached_answers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.json"
+            record = dict(dataType="基线诊断", questionSetType="核心问题", startedAt=None,
+                          finishedAt=None, platform="豆包", question="同一问题", answer="甲品牌和乙品牌",
+                          searchUrls=[], citationUrls=[], conversationUrl=None, batchId=7, runNumber=1, answerId=81)
+            source.write_text(json.dumps({"schemaVersion": 5, "records": [record,
+                dict(record, runNumber=2, answerId=82)]}), encoding="utf-8")
+            book, groups = geo.load_seegeo_json(source)
+            result = (["甲品牌", "乙品牌"], 0, 0, 1, "测试依据", [], True, True, [],
+                      {"顺序": "候选的推荐证据未在原文找到。"})
+            opts = {"endpoint": "https://test.maas.aliyuncs.com"}
+            events = []
+            def progress(phase, done):
+                events.append((phase, done))
+            cache = Path(directory) / "cache.sqlite"
+            with patch.object(geo, "analyze", return_value=result) as analyze:
+                answers = geo.analyze_all(groups, "甲品牌", (), opts, cache, progress)
+                geo.analyze_all(groups, "甲品牌", (), opts, cache, progress)
+                self.assertEqual(analyze.call_count, 1)
+            self.assertEqual(events, [("analyzing", 0), ("analyzing", 2), ("analyzing", 2)])
+            _, pending = geo.populate_questions(book, book.active, groups, answers, "甲品牌", True)
+            self.assertEqual(pending, 4)
+            overview, detail, index = book.worksheets
+            self.assertEqual(overview["F7"].value, "=$C$2")
+            self.assertEqual(index.title, "汇总索引")
+            self.assertEqual(index.sheet_state, "hidden")
+            self.assertNotIn("待复核明细", [row[0] for row in overview.values])
+            detail_header = next(row[0].row for row in detail.iter_rows() if row[0].value == "本题第几次")
+            rival = detail_header + 1
+            self.assertEqual(detail[f"C{rival}"].value, geo.PENDING)
+            self.assertEqual(detail[f"F{rival}"].value, result[-1]["顺序"])
+            self.assertEqual(detail[f"I{rival}"].value, 7)
+            self.assertEqual(detail[f"J{rival}"].value, 81)
+            self.assertIn(detail.title, index["A2"].value)
+            self.assertEqual(geo.RED.bgColor.rgb, "FFFFC7CE")
+
+    def test_ranked_catalog_and_question_order(self):
+        names = ["测试品牌", "首选", "第二", *[f"竞对{i:02}" for i in range(12)]]
+        typical = (names, 0, 0, 1, "", ["首选", "第二"], False, True, [], {})
+        incomplete = (["竞对10", "竞对11"], 0, 0, 0, "", ["竞对11"], True, True, [], {"顺序":"缺少证据"})
+        results = [typical, typical, typical, incomplete, typical]
+        root, catalog = geo.brand_catalog(results, "测试品牌")
+        ranked = geo.rank_competitors(catalog, root, results)
+        self.assertEqual([label for _, label in ranked], ["测试品牌", "第二", "首选", "竞对11", "竞对10",
+                                                        *[f"竞对{i:02}" for i in range(6)]])
+        self.assertEqual(len(geo.rank_competitors(catalog[:3], root, results)), 3)
+
+        def source(question, label, body, legacy=False, current=None):
+            values = ["基线诊断", label, None, None, "豆包", question, body, None, None, None]
+            return geo.SourceRow([(value, "s", None, None) for value in (values[5:] if legacy else values)],
+                                 {"currentQuestionSetType":current})
+
+        rows = [source("非核心", "非核心问题", "a"), source("混合", "非核心问题", "b", current="非核心问题"),
+                source("未分类", None, "c"), source("核心", "核心问题", "d"),
+                source("混合", "核心问题", "e", current="非核心问题")]
+        self.assertEqual(geo.question_priority((True, [source("旧版", None, "x", legacy=True)])), 2)
+        self.assertEqual(geo.question_priority((True,[source("重复", "非核心问题", "f"),
+            source("重复", "非核心问题", "g"),source("重复", "核心问题", "h")])),1)
+        self.assertEqual(geo.question_priority((True,[source("冲突", "非核心问题", "f", current="核心问题"),
+            source("冲突", "核心问题", "g", current="非核心问题")])),2)
+        for col, prefix in ((-3,"search"),(-2,"citation")):
+            domains = [f"https://{prefix}{i:02}.com/page" for i in range(12)]
+            rows[0][col] = ("\n".join(domains), "s", None, None)
+            rows[1][col] = (domains[-1], "s", None, None)
+        book = Workbook()
+        book.active.append(geo.SOURCE_HEADERS)
+        geo.populate_questions(book, book.active, geo.group_rows(rows), dict(zip("abcde", results)), "测试品牌")
+        self.assertEqual(book.sheetnames, ["总览", "01 核心", "02 非核心", "03 混合", "04 未分类", "汇总索引"])
+        self.assertEqual([book["03 混合"][f"B{row}"].value for row in (2,3)], ["非核心问题","核心问题"])
+        self.assertEqual(book["总览"]["A16"].value, ranked[-1][1])
+        self.assertIsNone(book["总览"]["A17"].value)
+        overview = book["总览"]
+        header = next(row[0].row for row in overview.iter_rows() if row[0].value == "子表编号")
+        for number, sheet in enumerate(book.worksheets[1:-1],1):
+            row = header + number
+            caption = overview[f"A{row}"]
+            self.assertEqual(caption.value, f"{number:02d}")
+            self.assertEqual(caption.hyperlink.location, f"'{sheet.title}'!A1")
+            self.assertEqual(overview[f"B{row}"].value, sheet.title[3:])
+            self.assertEqual(overview[f"C{row}"].value, ["核心问题","非核心问题","非核心问题","未分类"][number-1])
+            tail = next(c[0].row for c in sheet.iter_rows() if c[0].value=="品牌及竞对汇总")
+            self.assertEqual(overview[f"D{row}"].value, f"='{sheet.title}'!C{tail}")
+            self.assertEqual([overview.cell(row,c).value for c in range(5,11)],
+                             [f"='{sheet.title}'!{letter}{tail+2}" for letter in "GCEBID"])
+            self.assertEqual(overview[f"J{row}"].number_format, "0.0%")
+        for label, prefix in (("搜索","search"),("正文引用","citation")):
+            sources = [row for row in book["总览"].values if row[0] == label]
+            self.assertEqual(len(sources),10)
+            self.assertEqual([row[1] for row in sources],
+                             [f"{prefix}11.com",*[f"{prefix}{i:02}.com" for i in range(9)]])
+            self.assertTrue(all(row[3] == 13 for row in sources))
+        for leaf in book.worksheets[1:-1]:
+            table = next(row[0].row for row in leaf.iter_rows() if row[0].value == "本题第几次")
+            self.assertEqual({leaf.cell(row,2).value for row in range(table+1,leaf.max_row+1)},
+                             {label for _, label in ranked[1:]})
+
     def test_json_matches_excel_and_preserves_full_text_for_analysis(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

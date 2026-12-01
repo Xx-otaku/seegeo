@@ -1,17 +1,31 @@
 let token;
-export async function api(path, method = "GET", body) {
+async function apiResponse(path, method = "GET", body) {
   if (method !== "GET" && !token) token = (await api("/state")).token;
   const response = await fetch("/api" + path, {
     method,
     headers: { ...(token && { "X-Seegeo-Token": token }), ...(body !== undefined && { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await response.json();
   if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
     if (response.status === 403) token = undefined;
     throw Object.assign(new Error(data.error || "操作未完成"),{status:response.status});
   }
-  return data;
+  return response;
+}
+
+export async function api(path, method = "GET", body) {
+  return (await apiResponse(path,method,body)).json();
+}
+
+export async function downloadSelection(format, ids) {
+  const response = await apiResponse(`/export/results.${format}`,"POST",{ids});
+  const url = URL.createObjectURL(await response.blob());
+  const link = el("a",{href:url,download:`seegeo-results.${format}`});
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
 export function el(tag, attributes = {}, ...children) {

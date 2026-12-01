@@ -368,13 +368,16 @@ test("analysis settings stay private and jobs export the selected scope",async()
   let complete!:()=>void;
   let barrier = new Promise<void>(resolve=>{ complete=resolve; });
   let ready=false;
-  const inputs: Array<{records:Array<{answer:string}>}> = [];
+  const inputs: Array<{records:Array<{answer:string;questionSetType:string;currentQuestionSetType:string}>}> = [];
   const analysis=new AnalysisExport(folder,{
     ready:()=>ready,
-    run:async (input,output,_cache,credentials,_brand,signal)=>{
+    run:async (input,output,_cache,credentials,_brand,signal,progress)=>{
       assert.equal(credentials.deepseekKey,"test-deepseek");
       inputs.push(JSON.parse(await readFile(input,"utf8")));
+      const total = inputs.at(-1)!.records.length;
+      progress({phase:"analyzing",completed:1,total});
       await Promise.race([barrier,new Promise<void>((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason),{once:true}))]);
+      progress({phase:"writing",completed:total,total});
       const book=new ExcelJS.Workbook();
       book.addWorksheet("总览").addRow(["回答数",inputs.at(-1)!.records.length]);
       await book.xlsx.writeFile(output);
@@ -399,6 +402,7 @@ test("analysis settings stay private and jobs export the selected scope",async()
     libraries.import(libraryId,"一题");
     const create=()=>queue.createExecution({dataType:"基线诊断",libraries:[{libraryId,questionSetType:"核心问题",runs:1}]});
     const first=create(),second=create();
+    data.run("UPDATE libraries SET question_set_type=? WHERE id=?","非核心问题",libraryId);
     const long="😀".repeat(17000);
     data.completeTask(data.taskRows(first)[0].id,capture(long));
     data.completeTask(data.taskRows(second)[0].id,capture("第二个任务"));
@@ -417,10 +421,18 @@ test("analysis settings stay private and jobs export the selected scope",async()
     const selected=await send("analysis-jobs","POST",{...job,batchId:first});
     assert.equal(selected.statusCode,202);
     const id=selected.json().id;
+    assert.deepEqual(selected.json().progress,{phase:"analyzing",completed:0,total:1});
+    await until(()=>inputs.length===1);
+    assert.deepEqual((await send("analysis-jobs/"+id)).json().progress,{phase:"analyzing",completed:1,total:1});
+    assert.equal("answerId" in inputs[0].records[0],true);
+    assert.equal(inputs[0].records[0].questionSetType,"核心问题");
+    assert.equal(inputs[0].records[0].currentQuestionSetType,"非核心问题");
+    assert.equal("currentQuestionSetType" in (await send("results.json?batchId="+first)).json().records[0],false);
     assert.equal((await send("analysis-jobs","POST",job)).statusCode,409);
     assert.equal((await send(`analysis-jobs/${id}/file`)).statusCode,409);
     complete();
     assert.equal(await result(id),"ready");
+    assert.deepEqual((await send("analysis-jobs/"+id)).json().progress,{phase:"writing",completed:1,total:1});
     assert.deepEqual(inputs[0].records.map(r=>r.answer),[long]);
     const response=await send(`analysis-jobs/${id}/file`);
     assert.equal(response.statusCode,200);
@@ -432,6 +444,10 @@ test("analysis settings stay private and jobs export the selected scope",async()
     const all=(await send("analysis-jobs","POST",job)).json().id;
     assert.equal(await result(all),"ready");
     assert.deepEqual(new Set(inputs[1].records.map(r=>r.answer)),new Set([long,"第二个任务"]));
+    const multiple=(await send("analysis-jobs","POST",{...job,ids:[second,second]})).json().id;
+    assert.equal(await result(multiple),"ready");
+    assert.deepEqual(inputs[2].records.map(r=>r.answer),["第二个任务"]);
+    assert.equal((await send("analysis-jobs","POST",{...job,ids:[second],batchId:first})).statusCode,400);
     const settings=(await send("analysis-settings")).json();
     assert.equal(settings.targetBrand,job.targetBrand);
     assert.deepEqual(settings.aliases,job.aliases);
@@ -444,5 +460,60 @@ test("analysis settings stay private and jobs export the selected scope",async()
     await queue.stop();
     data.close();
     await rm(folder,{recursive:true,force:true});
+  }
+});
+
+test("批量导出按任务排序，保留重复采集并校验所选历史任务",async()=>{
+  const {data,libraries,queue}=setup();
+  const app=await appFor(data,libraries,queue,4317,false);
+  const host="127.0.0.1:4317";
+  const {token}= (await app.inject({url:"/api/state",headers:{host}})).json();
+  const post=(url:string,selected:number[])=>app.inject({url,method:"POST",headers:{host,"x-seegeo-token":token},payload:{ids:selected}});
+  try {
+    const libraryId=libraries.save("A");
+    libraries.import(libraryId,"同一道题");
+    const create=(prefix:string,questionSetType:"核心问题"|"非核心问题",runs=1)=>{
+      const batch=queue.createExecution({dataType:"验收测试",libraries:[{libraryId,questionSetType,runs}]});
+      for (const [index,row] of data.taskRows(batch).entries()) {
+        const result=capture(prefix+index);
+        result.sources.push({...result.sources[0],kind:"search",url:"https://example.org/search"});
+        data.completeTask(row.id,result);
+      }
+      return batch;
+    };
+    const first=create("一","核心问题",2);
+    const excluded=queue.create(libraryId);
+    data.completeTask(data.taskRows(excluded)[0].id,capture("未选"));
+    const last=create("三","非核心问题");
+    const selection=[first,last,first];
+    const scope=(await post("/api/results/selection",selection)).json();
+    assert.deepEqual(scope.records.map((row:{batchId:number})=>row.batchId),[last,first,first]);
+    assert.deepEqual(scope.missing,[]);
+    const json=(await post("/api/export/results.json",selection)).json();
+    assert.equal(json.schemaVersion,5);
+    assert.deepEqual(json.records.map((row:{answer:string})=>row.answer),["三0","一0","一1"]);
+    assert.deepEqual(json.records.map((row:{questionSetType:string})=>row.questionSetType),["非核心问题","核心问题","核心问题"]);
+    assert.equal((await post("/api/export/results.json",[first,excluded])).statusCode,409);
+    assert.equal((await post("/api/export/results.xlsx",[])).statusCode,400);
+    const file=await post("/api/export/results.xlsx",selection);
+    const book=new ExcelJS.Workbook();
+    await book.xlsx.load(file.rawPayload as unknown as ExcelJS.Buffer);
+    assert.deepEqual(book.worksheets.map(sheet=>sheet.name),["回答"]);
+    for (const [index,record] of json.records.entries()) {
+      const row=book.worksheets[0].getRow(index+2);
+      assert.deepEqual([2,7,8,9].map(column=>row.getCell(column).text),
+        [record.questionSetType,record.answer,record.searchUrls.join("\n"),record.citationUrls.join("\n")]);
+    }
+    await queue.removeExecutions([last]);
+    assert.deepEqual((await post("/api/results/selection",selection)).json().unavailableIds,[last]);
+    const unavailable=await post("/api/export/results.xlsx",selection);
+    assert.equal(unavailable.statusCode,409);
+    assert.match(unavailable.json().error,new RegExp("#"+last));
+    assert.equal((await app.inject({url:`/api/export/results.json?batchId=${first}`,headers:{host}})).json().records.length,2);
+    assert.equal((await app.inject({url:"/api/export/results.json",headers:{host}})).statusCode,409);
+  } finally {
+    await queue.stop();
+    await app.close();
+    data.close();
   }
 });

@@ -1,10 +1,10 @@
-import Fastify from "fastify";
+import Fastify, { type FastifyReply } from "fastify";
 import serve from "@fastify/static";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z, ZodError } from "zod";
 import { AnalysisExport, analysisFilename } from "./analysis-export.js";
-import { type Data, exportScope, workbook } from "./data.js";
+import { type Data, exportScope, analysisScope, workbook } from "./data.js";
 import { type Libraries } from "./libraries.js";
 import { type Queue } from "./queue.js";
 
@@ -175,29 +175,59 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
   app.post("/api/doubao/check",async () => ({status:await queue.collector.check()}));
   app.post("/api/doubao/test",req => queue.browserAction("test",z.object({question:questionText}).parse(req.body).question));
   app.get("/api/results/batches",() => data.batchRows().filter(batch=>batch.exportable));
-  app.get("/api/results",req => data.results(batchQuery.parse(req.query).batchId)
-    .map(({taskId,batchId,library,question,status,finishedAt,runNumber}) => ({taskId,batchId,library,question,status,finishedAt,runNumber})));
+  type Results = ReturnType<Data["results"]>;
+  const summarize = (records: Results) => records.map(({taskId,batchId,library,question,status,finishedAt,runNumber}) =>
+    ({taskId,batchId,library,question,status,finishedAt,runNumber}));
+  app.get("/api/results",req => summarize(data.results(batchQuery.parse(req.query).batchId)));
   app.get("/api/results/:id",(req,reply) => data.getResult(params.parse(req.params).id) ?? reply.code(404).send({error:"结果不存在"}));
-  const getExport = (query: unknown) => {
-    const {batchId} = batchQuery.parse(query);
-    const records = data.results(batchId);
-    const included = new Set(records.map(row=>row.batchId));
-    const missing = data.batchRows().filter(batch=>included.has(batch.id) &&
-      (!batch.data_type || batch.libraries.some(library=>!library.question_set_type)));
-    if (missing.length) throw Object.assign(new Error("请先补齐导出标签 "+missing.map(batch=>
-      `#${batch.id} ${[!batch.data_type ? "数据类型" : null,...batch.libraries.filter(l=>!l.question_set_type).map(l=>l.name)].filter(Boolean).join("、")}`).join("；")),
-      {statusCode:409});
-    return exportScope(data,batchId,records);
+
+  const missingLabels = (batches: ReturnType<Data["batchRows"]>) => batches.filter(batch=>
+    !batch.data_type || batch.libraries.some(library=>!library.question_set_type));
+  const conflict = (message: string) => Object.assign(new Error(message),{statusCode:409});
+  const checkLabels = (missing: ReturnType<Data["batchRows"]>) => {
+    if (missing.length) throw conflict("请先补齐导出标签 "+missing.map(batch=>
+      `#${batch.id} ${[!batch.data_type ? "数据类型" : null,...batch.libraries.filter(l=>!l.question_set_type).map(l=>l.name)].filter(Boolean).join("、")}`).join("；"));
   };
-  app.get("/api/export/results.json",(req,reply) => {
-    reply.header("Content-Disposition","attachment; filename=seegeo-results.json");
-    return {schemaVersion:5,records:getExport(req.query)};
+  const selection = (body: unknown) => {
+    const requested = [...new Set(z.object({ids}).parse(body).ids)].sort((a,b)=>b-a);
+    const byId = new Map(data.batchRows().map(batch=>[batch.id,batch]));
+    const unavailableIds = requested.filter(id=>!byId.get(id)?.exportable);
+    const available = requested.flatMap(id=>{
+      const batch=byId.get(id);
+      return batch?.exportable ? [batch] : [];
+    });
+    return {unavailableIds,missing:missingLabels(available),records:available.flatMap(batch=>data.results(batch.id))};
+  };
+
+  app.post("/api/results/selection",req => {
+    const scope=selection(req.body);
+    return {...scope,records:summarize(scope.records)};
   });
-  app.get("/api/export/results.xlsx",async (req,reply) => {
-    const bytes = await workbook(getExport(req.query));
+  const selectedExport = (body: unknown) => {
+    const {unavailableIds,missing,records}=selection(body);
+    if (unavailableIds.length) throw conflict("任务已删除或没有可导出的记录 "+unavailableIds.map(id=>`#${id}`).join("、"));
+    checkLabels(missing);
+    return records;
+  };
+  const existingExport = (query: unknown) => {
+    const records=data.results(batchQuery.parse(query).batchId);
+    const included=new Set(records.map(row=>row.batchId));
+    checkLabels(missingLabels(data.batchRows().filter(batch=>included.has(batch.id))));
+    return records;
+  };
+  const downloadJson = (reply: FastifyReply, records: Results) => {
+    reply.header("Content-Disposition","attachment; filename=seegeo-results.json");
+    return {schemaVersion:5,records:exportScope(data,undefined,records)};
+  };
+  const downloadExcel = async (reply: FastifyReply, records: Results) => {
+    const bytes=await workbook(exportScope(data,undefined,records));
     return reply.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
       .header("Content-Disposition","attachment; filename=seegeo-results.xlsx").send(Buffer.from(bytes));
-  });
+  };
+  app.get("/api/export/results.json",(req,reply) => downloadJson(reply,existingExport(req.query)));
+  app.get("/api/export/results.xlsx",(req,reply) => downloadExcel(reply,existingExport(req.query)));
+  app.post("/api/export/results.json",(req,reply) => downloadJson(reply,selectedExport(req.body)));
+  app.post("/api/export/results.xlsx",(req,reply) => downloadExcel(reply,selectedExport(req.body)));
   const workbookType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   const privateResponse = (reply: import("fastify").FastifyReply) => reply.header("Cache-Control","no-store");
   const credentialInput = z.object({
@@ -205,7 +235,7 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     endpoint:z.string().trim().max(512),
   });
   const analysisInput = z.object({
-    batchId:id.optional(),targetBrand:z.string().trim().min(1,"请填写目标品牌").max(120),
+    batchId:id.optional(),ids:ids.optional(),targetBrand:z.string().trim().min(1,"请填写目标品牌").max(120),
     aliases:z.array(z.string().trim().min(1).max(120)).max(100),
   });
   const jobParams = z.object({jobId:z.uuid()});
@@ -218,8 +248,10 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     return analysis.saveCredentials(credentialInput.parse(req.body));
   });
   app.post("/api/export/analysis-jobs",(req,reply) => {
-    const {batchId,targetBrand,aliases} = analysisInput.parse(req.body);
-    const job = analysis.start(getExport({batchId}), {targetBrand,aliases:[...new Set(aliases)]});
+    const {batchId,ids:selectedIds,targetBrand,aliases} = analysisInput.parse(req.body);
+    if (batchId !== undefined && selectedIds) throw Object.assign(new Error("请选择一种导出范围"),{statusCode:400});
+    const records = selectedIds ? selectedExport({ids:selectedIds}) : existingExport({batchId});
+    const job = analysis.start(analysisScope(data,records), {targetBrand,aliases:[...new Set(aliases)]});
     return privateResponse(reply).code(202).send(job);
   });
   app.get("/api/export/analysis-jobs/:jobId",(req,reply) => {

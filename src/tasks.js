@@ -1,3 +1,4 @@
+import {saveExportSelection} from "./export-selection.js";
 import {versionLink} from "./versions.js";
 import {taskEditor} from "./task-editor.js";
 import {api,el,button,bar,table,empty,select,message,time,status} from "./core.js";
@@ -30,7 +31,13 @@ export async function tasks(root,refresh) {
   };
   const master=el("input",{type:"checkbox","aria-label":"全选筛选范围",disabled:!visible.length});
   const checks=new Map();
+  const exportButton=button("导出所选",()=>{
+    saveExportSelection(selected);
+    location.hash="#data?scope=selected";
+  });
+
   function updateChecks() {
+    exportButton.disabled=!selected.size;
     master.checked=visible.length>0 && selected.size===visible.length;
     master.indeterminate=selected.size>0 && !master.checked;
     for (const [id,check] of checks) check.checked=selected.has(id);
@@ -74,7 +81,7 @@ export async function tasks(root,refresh) {
       })),
       bar(select([["","全部状态"],...["draft","queued","running","paused","waiting","completed","not_run","cancelled"].map(v=>[v,status(v)])],
         filter,async value=>{filter=value;await refresh();},"筛选任务状态"),
-      el("label",{class:"toggle"},master,`全选筛选结果（${visible.length}）`),button("删除所选",()=>remove([...selected]),"danger")),
+      el("label",{class:"toggle"},master,`全选筛选结果（${visible.length}）`),exportButton,button("删除所选",()=>remove([...selected]),"danger")),
       rows.length?table(["选","任务编号","数据类型","问题集","原定时间","进度","状态","操作"],rows):empty("当前范围没有任务。")),
     detailBatch ? el("section",{},bar(el("h2",{},`任务 #${detail} 采集记录`),button("关闭详情",async()=>{detail="";await refresh();})),
       captures.length ? table(["问题集","问题","第几次","状态","尝试","异常"],captures.slice(page*pageSize,(page+1)*pageSize).map(r=>[

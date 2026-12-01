@@ -163,6 +163,18 @@ export function exportScope(data: Data, batchId?: number, records = data.results
   });
 }
 
+export function analysisScope(data: Data, records: ReturnType<Data["results"]>) {
+  const classifications = new Map(data.rows<{id:number; question_set_type:QuestionSetType}>(
+    "SELECT q.id,l.question_set_type FROM questions q JOIN libraries l ON l.id=q.library_id " +
+    "WHERE q.deleted_at IS NULL AND l.deleted_at IS NULL AND l.question_set_type IN ('核心问题','非核心问题')",
+  ).map(row => [row.id,row.question_set_type]));
+  return exportScope(data, undefined, records).map((record, index) => ({
+    ...record, batchId:records[index].batchId, runNumber:records[index].runNumber,
+    answerId:records[index].taskId,
+    currentQuestionSetType:classifications.get(records[index].questionId) ?? null,
+  }));
+}
+
 export async function workbook(records: ReturnType<typeof exportScope>) {
   const book = new ExcelJS.Workbook();
   const answers = book.addWorksheet("回答");

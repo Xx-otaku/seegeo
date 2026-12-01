@@ -4,7 +4,8 @@ import { accessSync, constants, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { mkdtemp, open, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { exportScope } from "./data.js";
+import { createInterface } from "node:readline";
+import type { analysisScope } from "./data.js";
 import { dataDir } from "./config.js";
 
 export const analysisFilename = "seegeo-results-analysis.xlsx";
@@ -17,11 +18,12 @@ type Credentials = { deepseekKey: string; dashscopeKey: string; endpoint: string
 type Brand = { targetBrand: string; aliases: string[] };
 type StoredSettings = Partial<Credentials & Brand>;
 type Status = "running" | "ready" | "failed";
-type Job = { id: string; status: Status; folder?: string; error?: string; timer?: NodeJS.Timeout };
-type Records = ReturnType<typeof exportScope>;
+type Progress = { phase: "analyzing" | "writing"; completed: number; total: number };
+type Job = { id: string; status: Status; progress: Progress; folder?: string; error?: string; timer?: NodeJS.Timeout };
+type Records = ReturnType<typeof analysisScope>;
 type Processor = {
   ready: () => boolean;
-  run: (input: string, output: string, cache: string, credentials: Credentials, brand: Brand, signal: AbortSignal) => Promise<void>;
+  run: (input: string, output: string, cache: string, credentials: Credentials, brand: Brand, signal: AbortSignal, progress: (event: Progress) => void) => Promise<void>;
 };
 
 export function analysisError(statusCode: number, message: string) {
@@ -42,15 +44,23 @@ const processor: Processor = {
       return false;
     }
   },
-  run(input, output, cache, credentials, brand, signal) {
+  run(input, output, cache, credentials, brand, signal, progress) {
     return new Promise((resolve, reject) => {
-      const args = [script, input, "--seegeo-json", "--output", output, "--target-brand=" + brand.targetBrand,
+      const args = [script, input, "--seegeo-json", "--progress-json", "--output", output, "--target-brand=" + brand.targetBrand,
         ...brand.aliases.map(alias => "--alias=" + alias)];
-      const child = spawn(python, args, {signal, stdio:["ignore","ignore","pipe"], env:{
+      const child = spawn(python, args, {signal, stdio:["ignore","pipe","pipe"], env:{
         ...process.env, PYTHONUTF8:"1", DEEPSEEK_API_KEY:credentials.deepseekKey,
         DASHSCOPE_API_KEY:credentials.dashscopeKey, BAILIAN_DECISION_ENDPOINT:credentials.endpoint,
         GEO_ANALYSIS_CACHE:cache,
       }});
+      createInterface({input:child.stdout}).on("line", line => {
+        if (!line.startsWith("{") || line.length > 256) return;
+        try {
+          const event = JSON.parse(line) as Progress;
+          if ((event.phase === "analyzing" || event.phase === "writing") &&
+              Number.isSafeInteger(event.completed) && Number.isSafeInteger(event.total)) progress(event);
+        } catch { /* Standard output also carries CLI messages. */ }
+      });
       let stderr = "";
       child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
       let spawnFailed = false;
@@ -61,7 +71,7 @@ const processor: Processor = {
         const message = http ? `${http[1]} HTTP ${http[2]}，请检查 API Key、额度和模型权限。`
           : spawnFailed || stderr.includes("ModuleNotFoundError")
             ? "分析环境无法启动，请重新运行 Setup.command。"
-            : "分析表生成失败，请重试。";
+            : /处理失败：(.*超过 Excel 行数上限，请缩小导出范围。)/.exec(stderr)?.[1] ?? "分析表生成失败，请重试。";
         reject(analysisError(422, message));
       });
     });
@@ -123,12 +133,12 @@ export class AnalysisExport {
     const {deepseekKey, dashscopeKey, endpoint} = settings;
     if (!deepseekKey || !dashscopeKey || !endpoint) throw analysisError(400, "请先配置分析服务凭证。");
     this.writeSettings({...settings,...brand});
-    const job: Job = {id:randomUUID(), status:"running"};
+    const job: Job = {id:randomUUID(), status:"running", progress:{phase:"analyzing",completed:0,total:records.length}};
     this.jobs.set(job.id,job);
     const controller = new AbortController();
     const completion = this.run(job, records, {deepseekKey,dashscopeKey,endpoint}, brand, controller.signal);
     this.active = {controller,completion};
-    return {id:job.id,status:job.status};
+    return {id:job.id,status:job.status,progress:job.progress};
   }
 
   private async run(job: Job, records: Records, credentials: Credentials, brand: Brand, signal: AbortSignal) {
@@ -139,11 +149,17 @@ export class AnalysisExport {
       try {
         await writeFile(input, JSON.stringify({schemaVersion:5,records}), {mode:0o600});
         signal.throwIfAborted();
-        await this.worker.run(input,output,join(this.folder,"cache.sqlite3"),credentials,brand,signal);
+        await this.worker.run(input,output,join(this.folder,"cache.sqlite3"),credentials,brand,signal,event => {
+          if (event.total === records.length && event.completed >= job.progress.completed &&
+              event.completed <= event.total && (job.progress.phase !== "writing" || event.phase === "writing")) {
+            job.progress = event;
+          }
+        });
         if (!(await stat(output)).size) throw new Error("Empty workbook");
       } finally {
         await rm(input,{force:true});
       }
+      job.progress = {phase:"writing",completed:records.length,total:records.length};
       job.status = "ready";
     } catch (error) {
       job.status = "failed";
@@ -166,7 +182,7 @@ export class AnalysisExport {
   status(id: string) {
     const job = this.jobs.get(id);
     if (!job) throw analysisError(404, "分析任务不存在或下载已过期。");
-    return {id,status:job.status,error:job.error};
+    return {id,status:job.status,progress:job.progress,error:job.error};
   }
 
   async download(id: string) {

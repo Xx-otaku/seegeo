@@ -3,12 +3,25 @@ import {api,bar,button,el,field,message} from "./core.js";
 const jobKey = "seegeo-analysis-job";
 const downloadedKey = "seegeo-analysis-download";
 
-export function analysisExport(batch, canExport) {
+export function analysisExport(scope, canExport) {
   const panel = el("section",{});
   const options = el("details",{});
   const status = el("p",{"role":"status"});
   const download = el("div",{});
-  panel.append(options,status,download);
+  const progress = el("progress",{"aria-label":"分析导出进度",hidden:true});
+  panel.append(options,status,progress,download);
+
+  function showProgress(event) {
+    progress.hidden = false;
+    if (event.phase === "writing") {
+      progress.removeAttribute("value");
+      status.textContent = "正在生成 Excel…";
+    } else {
+      progress.max = event.total;
+      progress.value = event.completed;
+      status.textContent = `已处理 ${event.completed} / ${event.total} 条回答`;
+    }
+  }
   options.append(el("summary",{},"分析导出设置"));
 
   const brand = el("input",{type:"text",maxlength:120,required:true});
@@ -34,11 +47,11 @@ export function analysisExport(batch, canExport) {
       throw new Error(settings?.ready ? "请先保存分析服务凭证。" : "分析环境未就绪，请运行 Setup.command。");
     }
     const job = await api("/export/analysis-jobs","POST",{
-      ...(batch && {batchId:Number(batch)}),targetBrand,
+      ...scope,targetBrand,
       aliases:[...new Set(aliases.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean))],
     });
     sessionStorage.setItem(jobKey,job.id);
-    status.textContent = "正在分析并生成 Excel…";
+    showProgress(job.progress);
     download.replaceChildren();
     follow(job.id);
   }
@@ -89,11 +102,12 @@ export function analysisExport(batch, canExport) {
         const job = await api("/export/analysis-jobs/" + id);
         if (!panel.isConnected || sessionStorage.getItem(jobKey) !== id) return;
         if (job.status === "running") {
-          status.textContent = "正在分析并生成 Excel…";
+          showProgress(job.progress);
           setTimeout(poll,1000);
           return;
         }
         tracking = false;
+        progress.hidden = true;
         updateSubmit();
         if (job.status === "failed") {
           status.textContent = job.error;
@@ -108,6 +122,7 @@ export function analysisExport(batch, canExport) {
         }
       } catch (error) {
         tracking = false;
+        progress.hidden = true;
         updateSubmit();
         if (panel.isConnected) {
           if (error.status === 404) sessionStorage.removeItem(jobKey);
