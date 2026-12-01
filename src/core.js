@@ -9,7 +9,7 @@ export async function api(path, method = "GET", body) {
   const data = await response.json();
   if (!response.ok) {
     if (response.status === 403) token = undefined;
-    throw new Error(data.error || "操作未完成");
+    throw Object.assign(new Error(data.error || "操作未完成"),{status:response.status});
   }
   return data;
 }

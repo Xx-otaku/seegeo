@@ -1,0 +1,10 @@
+certifi==2026.11.20
+charset-normalizer==3.5.3
+et_xmlfile==2.0.0
+filelock==3.19.1
+idna==3.20
+openpyxl==3.1.5
+requests==2.32.5
+requests-file==3.0.1
+tldextract==5.3.0
+urllib3==2.6.3

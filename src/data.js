@@ -1,3 +1,4 @@
+import {analysisExport} from "./analysis-export.js";
 import {api,button,bar,table,empty,select,capture,el,time,status,field,message} from "./core.js";
 import {classification,dataTypeEditor} from "./task-editor.js";
 
@@ -27,6 +28,7 @@ export async function data(root,refresh) {
     },"导出范围"),
     records.length && !missing.length ? [download("json","导出 JSON","primary"),download("xlsx","导出 Excel","")] : null,
     button("刷新",refresh)));
+  root.append(analysisExport(batch, records.length > 0 && !missing.length));
   if (missing.length) root.append(el("section",{},el("h2",{},"补齐后可以导出"),
     missing.map(task=>exportLabels(task,refresh))));
   root.append(records.length ? table(["任务编号","问题集","问题","第几次","状态","采集结束"],records.map(r=>[

@@ -1,3 +1,7 @@
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AnalysisExport } from "../server/analysis-export.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import ExcelJS from "exceljs";
@@ -356,4 +360,89 @@ test("固定排期的同日标签、暂停及改期计数，部分与全部问�
     assert.equal(queue.rules.list()[0].used,3);
     assert.equal(data.batchRows().some(b=>b.id===notRun),false);
   } finally { await queue.stop(); data.close(); }
+});
+
+test("analysis settings stay private and jobs export the selected scope",async()=>{
+  const {data,libraries,queue}=setup();
+  const folder=await mkdtemp(join(tmpdir(),"seegeo-analysis-test-"));
+  let complete!:()=>void;
+  let barrier = new Promise<void>(resolve=>{ complete=resolve; });
+  let ready=false;
+  const inputs: Array<{records:Array<{answer:string}>}> = [];
+  const analysis=new AnalysisExport(folder,{
+    ready:()=>ready,
+    run:async (input,output,_cache,credentials,_brand,signal)=>{
+      assert.equal(credentials.deepseekKey,"test-deepseek");
+      inputs.push(JSON.parse(await readFile(input,"utf8")));
+      await Promise.race([barrier,new Promise<void>((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason),{once:true}))]);
+      const book=new ExcelJS.Workbook();
+      book.addWorksheet("总览").addRow(["回答数",inputs.at(-1)!.records.length]);
+      await book.xlsx.writeFile(output);
+    },
+  });
+  const app=await appFor(data,libraries,queue,4317,false,analysis);
+  const host="localhost:4317";
+  const token=(await app.inject({url:"/api/state",headers:{host}})).json().token;
+  const send=(path:string,method:"POST"|"GET"|"PUT"="GET",payload?:object)=>
+    app.inject({url:"/api/export/"+path,method,headers:{host,"x-seegeo-token":token},payload});
+  async function result(jobId:string) {
+    let status;
+    for (let i=0; i<100; i++) {
+      status=(await send("analysis-jobs/"+jobId)).json().status;
+      if (status!=="running") return status;
+      await delay(10);
+    }
+    return status;
+  }
+  try {
+    const libraryId=libraries.save("导出范围");
+    libraries.import(libraryId,"一题");
+    const create=()=>queue.createExecution({dataType:"基线诊断",libraries:[{libraryId,questionSetType:"核心问题",runs:1}]});
+    const first=create(),second=create();
+    const long="😀".repeat(17000);
+    data.completeTask(data.taskRows(first)[0].id,capture(long));
+    data.completeTask(data.taskRows(second)[0].id,capture("第二个任务"));
+    const job={targetBrand:"示例品牌",aliases:["别名"]};
+    assert.equal((await send("analysis-jobs","POST",job)).statusCode,503);
+    ready=true;
+    assert.equal((await send("analysis-jobs","POST",job)).statusCode,400);
+    const credentials={deepseekKey:"test-deepseek",dashscopeKey:"test-bailian",
+      endpoint:"https://test.maas.aliyuncs.com/compatible-mode/v1/systemone"};
+    assert.equal((await send("analysis-settings","PUT",{...credentials,endpoint:"https://example.org"})).statusCode,400);
+    const saved=await send("analysis-settings","PUT",credentials);
+    assert.equal(saved.json().configured,true);
+    assert.doesNotMatch(saved.body,/test-deepseek|test-bailian/);
+    assert.equal((await stat(join(folder,"settings.json"))).mode & 0o777,0o600);
+    assert.equal((await send("analysis-jobs","POST",{...job,batchId:9000})).statusCode,400);
+    const selected=await send("analysis-jobs","POST",{...job,batchId:first});
+    assert.equal(selected.statusCode,202);
+    const id=selected.json().id;
+    assert.equal((await send("analysis-jobs","POST",job)).statusCode,409);
+    assert.equal((await send(`analysis-jobs/${id}/file`)).statusCode,409);
+    complete();
+    assert.equal(await result(id),"ready");
+    assert.deepEqual(inputs[0].records.map(r=>r.answer),[long]);
+    const response=await send(`analysis-jobs/${id}/file`);
+    assert.equal(response.statusCode,200);
+    assert.match(response.headers["content-disposition"] as string,/seegeo-results-analysis\.xlsx/);
+    const book=new ExcelJS.Workbook();
+    await book.xlsx.load(response.rawPayload as unknown as ExcelJS.Buffer);
+    assert.equal(book.getWorksheet("总览")!.getCell("B1").value,1);
+    barrier=Promise.resolve();
+    const all=(await send("analysis-jobs","POST",job)).json().id;
+    assert.equal(await result(all),"ready");
+    assert.deepEqual(new Set(inputs[1].records.map(r=>r.answer)),new Set([long,"第二个任务"]));
+    const settings=(await send("analysis-settings")).json();
+    assert.equal(settings.targetBrand,job.targetBrand);
+    assert.deepEqual(settings.aliases,job.aliases);
+    const legacy=queue.create(libraryId);
+    data.completeTask(data.taskRows(legacy)[0].id,capture());
+    assert.equal((await send("analysis-jobs","POST",job)).statusCode,409);
+  } finally {
+    complete();
+    await app.close();
+    await queue.stop();
+    data.close();
+    await rm(folder,{recursive:true,force:true});
+  }
 });

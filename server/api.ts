@@ -3,6 +3,7 @@ import serve from "@fastify/static";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z, ZodError } from "zod";
+import { AnalysisExport, analysisFilename } from "./analysis-export.js";
 import { type Data, exportScope, workbook } from "./data.js";
 import { type Libraries } from "./libraries.js";
 import { type Queue } from "./queue.js";
@@ -31,7 +32,7 @@ const schedule = z.discriminatedUnion("mode",[
 const ruleInput = z.object({name,enabled:z.boolean(),total:z.number().int().positive().safe().nullable(),config:schedule});
 const labelInput = z.object({dataType:dataType.unwrap(),libraries:z.array(z.object({id,questionSetType:questionSetType.unwrap()})).min(1)});
 
-export async function appFor(data: Data, libraries: Libraries, queue: Queue, port: number, assets = true) {
+export async function appFor(data: Data, libraries: Libraries, queue: Queue, port: number, assets = true, analysis = new AnalysisExport()) {
   const app = Fastify({ bodyLimit: 4 * 1024 * 1024 });
   const token = randomBytes(24).toString("hex");
   const hosts = new Set([`127.0.0.1:${port}`,`localhost:${port}`]);
@@ -197,6 +198,40 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     return reply.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
       .header("Content-Disposition","attachment; filename=seegeo-results.xlsx").send(Buffer.from(bytes));
   });
+  const workbookType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  const privateResponse = (reply: import("fastify").FastifyReply) => reply.header("Cache-Control","no-store");
+  const credentialInput = z.object({
+    deepseekKey:z.string().trim().max(4096),dashscopeKey:z.string().trim().max(4096),
+    endpoint:z.string().trim().max(512),
+  });
+  const analysisInput = z.object({
+    batchId:id.optional(),targetBrand:z.string().trim().min(1,"请填写目标品牌").max(120),
+    aliases:z.array(z.string().trim().min(1).max(120)).max(100),
+  });
+  const jobParams = z.object({jobId:z.uuid()});
+  app.get("/api/export/analysis-settings",(_req,reply) => {
+    privateResponse(reply);
+    return analysis.settings();
+  });
+  app.put("/api/export/analysis-settings",(req,reply) => {
+    privateResponse(reply);
+    return analysis.saveCredentials(credentialInput.parse(req.body));
+  });
+  app.post("/api/export/analysis-jobs",(req,reply) => {
+    const {batchId,targetBrand,aliases} = analysisInput.parse(req.body);
+    const job = analysis.start(getExport({batchId}), {targetBrand,aliases:[...new Set(aliases)]});
+    return privateResponse(reply).code(202).send(job);
+  });
+  app.get("/api/export/analysis-jobs/:jobId",(req,reply) => {
+    privateResponse(reply);
+    return analysis.status(jobParams.parse(req.params).jobId);
+  });
+  app.get("/api/export/analysis-jobs/:jobId/file",async (req,reply) => {
+    const stream = await analysis.download(jobParams.parse(req.params).jobId);
+    return privateResponse(reply).type(workbookType)
+      .header("Content-Disposition",`attachment; filename=${analysisFilename}`).send(stream);
+  });
+  app.addHook("onClose",() => analysis.close());
   if (assets) await app.register(serve,{root:fileURLToPath(new URL("../dist",import.meta.url))});
   return app;
 }

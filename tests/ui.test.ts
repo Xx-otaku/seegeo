@@ -1,3 +1,8 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import ExcelJS from "exceljs";
+import { AnalysisExport } from "../server/analysis-export.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
@@ -31,7 +36,16 @@ test("browser follows all four modules from import to source export", {timeout:3
     startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),
   });
   const queue=new Queue(data,libraries,{fresh:collect,restore:collect,check:async()=> "ready" as const,login:async()=> "ready" as const,state:"ready",close:async()=>{},interrupt:async()=>{}});
-  const app=await appFor(data,libraries,queue,port);
+  const folder=await mkdtemp(join(tmpdir(),"seegeo-analysis-ui-"));
+  let finishAnalysis!:()=>void;
+  const analysisCanFinish=new Promise<void>(resolve=>{finishAnalysis=resolve;});
+  const analysis=new AnalysisExport(folder,{ready:()=>true,run:async (_input,output)=>{
+    await analysisCanFinish;
+    const book=new ExcelJS.Workbook();
+    book.addWorksheet("总览").addRow(["分析完成"]);
+    await book.xlsx.writeFile(output);
+  }});
+  const app=await appFor(data,libraries,queue,port,true,analysis);
   await app.listen({host:"127.0.0.1",port});
   const browser=await chromium.launch();
   try {
@@ -86,11 +100,27 @@ test("browser follows all four modules from import to source export", {timeout:3
     assert.equal(task?.attempts,1);
     assert.equal(await page.getByRole("link",{name:"https://example.org/1"}).getAttribute("href"),"https://example.org/1");
     assert.match((await page.getByRole("link",{name:"导出 JSON"}).getAttribute("href")) || "",/results\.json\?batchId=/);
+    await page.getByLabel("目标品牌").fill("示例品牌");
+    await page.getByLabel("已确认的别名").fill("示例别名");
+    await page.getByLabel("DeepSeek API Key").fill("test-deepseek");
+    await page.getByLabel("百炼 API Key").fill("test-bailian");
+    await page.getByLabel("百炼 System One 地址").fill("https://test.maas.aliyuncs.com/compatible-mode/v1/systemone");
+    await page.getByRole("button",{name:"保存凭证"}).click();
+    await page.getByText("分析服务凭证已保存").waitFor();
+    await page.getByRole("button",{name:"导出分析 Excel",exact:true}).click();
+    await page.getByText("正在分析并生成 Excel…").waitFor();
+    await page.reload();
+    const downloaded=page.waitForEvent("download");
+    finishAnalysis();
+    assert.equal((await downloaded).suggestedFilename(),"seegeo-results-analysis.xlsx");
+    await page.getByRole("link",{name:"重新下载分析 Excel"}).waitFor();
   } finally {
+    finishAnalysis();
     await browser.close();
     await queue.stop();
     await app.close();
     data.close();
+    await rm(folder,{recursive:true,force:true});
   }
 });
 
