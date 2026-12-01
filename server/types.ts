@@ -76,6 +76,7 @@ export interface Question {
   updated_at: string;
 }
 export interface Task {
+  run_number?:number;
   id: number;
   batch_id: number;
   question_id: number;

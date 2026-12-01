@@ -10,7 +10,7 @@ const routes=[...document.querySelectorAll("nav a")];
 const target=document.querySelector("#content");
 let generation=0;
 async function render() {
-  const key=location.hash.slice(1);
+  const key=location.hash.slice(1).split("?")[0];
   const route=Object.hasOwn(pages,key) ? key : "libraries";
   const current=++generation;
   const view=document.createElement("div");

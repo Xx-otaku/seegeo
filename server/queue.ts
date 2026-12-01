@@ -1,29 +1,15 @@
-import { type Batch, type Data, type Library, type Plan, type Slot } from "./data.js";
+import { type Batch, type Data, type Library } from "./data.js";
 import { type Libraries } from "./libraries.js";
 import { CollectorError, type Capture } from "./types.js";
 import type { CaptureEnvironment } from "./environment.js";
 import { type Doubao } from "./doubao.js";
 
-const shanghai = 8 * 3600000;
-const day = 24 * 3600000;
+import { TaskRules, type TaskSetup } from "./task-rules.js";
 const stamp = (time = Date.now()) => new Date(time).toISOString();
 const terminal = "'succeeded','partial','failed','skipped','cancelled'";
 type Collector = Pick<Doubao, "fresh" | "restore" | "interrupt" | "check" | "close" | "login" | "state">;
 type PendingEnvironment = { url: string | null; environment: CaptureEnvironment };
 type Repair = { repair: number; repair_url: string | null; repair_replace: number; pending_environment: string | null };
-
-export function slotsBetween(plan: Plan, from: number, until: number) {
-  const slots: number[] = [];
-  for (let midnight = Math.floor((from + shanghai) / day) * day; midnight <= until + shanghai; midnight += day) {
-    if (!plan.weekdays.includes(new Date(midnight).getUTCDay())) continue;
-    for (const time of plan.times) {
-      const [hour, minute] = time.split(":").map(Number);
-      const slot = midnight - shanghai + (hour * 60 + minute) * 60000;
-      if (slot > from && slot <= until) slots.push(slot);
-    }
-  }
-  return slots;
-}
 
 export class Queue {
   current: { id: number; batch: number; controller: AbortController } | null = null;
@@ -34,7 +20,10 @@ export class Queue {
   private stopped = false;
   private held: number | null = null;
   private control: Promise<unknown> = Promise.resolve();
-  constructor(private data: Data, private libraries: Libraries, readonly collector: Collector) {}
+  readonly rules: TaskRules;
+  constructor(private data: Data, private libraries: Libraries, readonly collector: Collector) {
+    this.rules = new TaskRules(data,(setup,trigger,planned,now)=>this.createExecution(setup,trigger,planned,now));
+  }
 
   private serialize<T>(fn: () => Promise<T> | T) {
     const next = this.control.then(fn);
@@ -53,65 +42,49 @@ export class Queue {
   }
   tick(now = Date.now()) {
     const missed = this.lastTick === null || now - this.lastTick > 30000;
-    this.data.transaction(() => {
-      const libraries = this.data.rows<Library>("SELECT * FROM libraries WHERE deleted_at IS NULL AND schedule IS NOT NULL ORDER BY id");
-      const due: { library: Library; time: number }[] = [];
-      for (const library of libraries) {
-        const plan = JSON.parse(library.schedule!) as Plan;
-        if (!plan.enabled) continue;
-        for (const time of slotsBetween(plan,library.cursor ?? now,now)) due.push({ library,time });
-        this.data.run("UPDATE libraries SET cursor=MAX(COALESCE(cursor,?),?) WHERE id=?",now,now,library.id);
-      }
-      due.sort((a,b) => a.time - b.time || a.library.id - b.library.id);
-      for (const {library,time} of due) {
-        const planned = stamp(time);
-        const created = this.data.run("INSERT OR IGNORE INTO schedule_slots(library_id,library_name,planned_at,state) VALUES(?,?,?,?)",
-          library.id,library.name,planned,missed ? "missed" : "queued");
-        if (!created.changes || missed) continue;
-        const id = Number(created.lastInsertRowid);
-        if (!this.libraries.list(library.id).some(q => q.enabled)) {
-          this.data.run("UPDATE schedule_slots SET state='missed',reason=? WHERE id=?","没有启用的问题",id);
-          continue;
-        }
-        const batch = this.create(library.id,undefined,"schedule",planned,now);
-        this.data.run("UPDATE schedule_slots SET batch_id=? WHERE id=?",batch,id);
-      }
-    });
+    this.rules.tick(now,missed);
     this.lastTick = now;
     this.kick();
   }
-  create(library: number, ids?: number[], trigger = "manual", planned?: string, now = Date.now()) {
-    return this.data.transaction(() => {
-      const lib = this.libraries.get(library);
-      const list = this.libraries.list(library);
-      const questions = list.filter(q => q.enabled && (!ids || ids.includes(q.id)));
-      if (ids && questions.length !== new Set(ids).size) throw new Error("部分问题不存在或未启用");
-      if (!questions.length) throw new Error("没有启用的问题");
-      const version = this.data.snapshot(library,list.map(q => ({id:q.id,text:q.text,enabled:!!q.enabled,version:q.version})),stamp(now));
-      const batch = Number(this.data.run("INSERT INTO batches(trigger,scheduled_at,created_at,control_state,library_id,library_name,queued_at,version_id,selected_count) VALUES(?,?,?,?,?,?,?,?,?)",
-        trigger,planned ?? null,stamp(now),trigger === "manual" ? "draft" : "queued",library,lib.name,trigger === "manual" ? null : stamp(now),version,questions.length).lastInsertRowid);
-      for (const q of questions) this.data.run("INSERT INTO tasks(batch_id,question_id,question_text,question_version,group_name,platform) VALUES(?,?,?,?,?,'doubao')",batch,q.id,q.text,q.version,lib.name);
+  create(library: number, ids?: number[]) {
+    const lib = this.libraries.get(library);
+    return this.createExecution({dataType:null,libraries:[{libraryId:library,questionSetType:lib.question_set_type,runs:1,questionIds:ids}]});
+  }
+  createExecution(setup: TaskSetup, trigger="manual", planned?:string, now=Date.now()) {
+    return this.data.transaction(()=>{
+      const manual = trigger==="manual";
+      const prepared = setup.libraries.map(selection=>{
+        const lib = this.data.one<Library>("SELECT * FROM libraries WHERE id=?",selection.libraryId);
+        const list = lib && !lib.deleted_at ? this.libraries.list(lib.id) : [];
+        const questions = list.filter(q=>q.enabled && (!selection.questionIds || selection.questionIds.includes(q.id)));
+        if (selection.questionIds && questions.length!==new Set(selection.questionIds).size) throw new Error("部分问题不存在或未启用");
+        const reason = !lib || lib.deleted_at ? "问题集已删除" : !questions.length ? "没有启用的问题" : null;
+        if (manual && reason) throw new Error(reason);
+        const version = list.length && lib ? this.data.snapshot(lib.id,list.map(q=>({id:q.id,text:q.text,enabled:!!q.enabled,version:q.version})),stamp(now)) : null;
+        return {selection,lib,questions,version,reason,name:lib?.name ?? `问题集 #${selection.libraryId}`};
+      });
+      const single = prepared.length===1 ? prepared[0] : undefined;
+      const count = prepared.reduce((n,group)=>n+group.questions.length,0);
+      const batch = Number(this.data.run(`INSERT INTO batches(trigger,scheduled_at,created_at,control_state,library_id,library_name,
+        queued_at,version_id,selected_count,question_set_type,data_type,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+        trigger,planned??null,stamp(now),manual?"draft":count?"queued":"not_run",single?.lib?.id??null,
+        prepared.map(group=>group.name).join("、"),manual?null:stamp(now),single?.version??null,count,
+        single?.selection.questionSetType??null,setup.dataType,count?null:stamp(now)).lastInsertRowid);
+      for (const group of prepared) {
+        const membership = Number(this.data.run(`INSERT INTO task_libraries(batch_id,library_id,name,version_id,question_set_type,runs,selected_count,reason)
+          VALUES(?,?,?,?,?,?,?,?)`,batch,group.lib?.id??null,group.name,group.version,group.selection.questionSetType,group.selection.runs,
+          group.questions.length,group.reason).lastInsertRowid);
+        for (const q of group.questions) {
+          for (let run=1;run<=group.selection.runs;run++) this.data.run(`INSERT INTO tasks(batch_id,question_id,question_text,question_version,group_name,platform,run_number,task_library_id)
+            VALUES(?,?,?,?,?,'doubao',?,?)`,batch,q.id,q.text,q.version,group.name,run,membership);
+        }
+      }
       return batch;
     });
   }
-  missed() {
-    return this.data.rows<Slot>(`SELECT s.*, CASE WHEN l.deleted_at IS NOT NULL THEN '问题库已删除'
-      WHEN NOT EXISTS(SELECT 1 FROM questions q WHERE q.library_id=l.id AND q.deleted_at IS NULL AND q.enabled=1) THEN '没有启用的问题' END AS reason
-      FROM schedule_slots s JOIN libraries l ON l.id=s.library_id WHERE s.state IN ('missed','retrieved') ORDER BY s.planned_at DESC,s.id DESC`);
-  }
+  missed() { return this.rules.missed(); }
   replay(ids: number[]) {
-    const result = this.data.transaction(() => {
-      const batches: number[] = [], skipped: number[] = [];
-      for (const slot of this.missed().filter(s => ids.includes(s.id)).reverse()) {
-        if (slot.batch_id !== null) { batches.push(slot.batch_id); continue; }
-        const lib = this.data.one<Library>("SELECT * FROM libraries WHERE id=?",slot.library_id);
-        if (!lib || lib.deleted_at || !this.libraries.list(slot.library_id).some(q => q.enabled)) { skipped.push(slot.id); continue; }
-        const id = this.create(slot.library_id,undefined,"missed",slot.planned_at);
-        this.data.run("UPDATE schedule_slots SET state='retrieved',batch_id=?,reason=NULL WHERE id=?",id,slot.id);
-        batches.push(id);
-      }
-      return { batches, skipped };
-    });
+    const result = this.rules.replay(ids);
     this.kick();
     return result;
   }
@@ -140,26 +113,27 @@ export class Queue {
       this.kick();
     });
   }
-  remove(ids: number[]) {
-    return this.serialize(async () => {
-      const rows = this.data.taskRows().filter(t => ids.includes(t.id));
-      if (rows.length !== new Set(ids).size) throw new Error("部分任务已不存在，请刷新列表");
-      if (this.current && ids.includes(this.current.id)) await this.abort(this.current.batch);
-      this.data.transaction(() => {
-        for (const t of rows) {
-          this.data.run("DELETE FROM task_attempts WHERE task_id=?",t.id);
-          this.data.run("DELETE FROM baseline_reviews WHERE task_id=?",t.id);
-          this.data.run(`UPDATE tasks SET deleted_at=?,status='cancelled',answer=NULL,answer_html=NULL,sources='[]',mode=NULL,
-            source_status=NULL,environment=NULL,pending_environment=NULL,recapture_method=NULL,model=NULL,conversation_url=NULL,repair_url=NULL,diagnostic=NULL,error=NULL WHERE id=?`,stamp(),t.id);
-          this.finish(t.batch_id);
-          this.data.run(`UPDATE batches SET control_state='running' WHERE id=? AND control_state='waiting'
-            AND NOT EXISTS(SELECT 1 FROM tasks WHERE batch_id=? AND deleted_at IS NULL AND platform='doubao'
-              AND status IN ('waiting_login','waiting_verification'))`,t.batch_id,t.batch_id);
-          if (this.held === t.batch_id && !this.data.taskRows(t.batch_id).some(row => !["succeeded","partial","failed","skipped","cancelled"].includes(row.status))) this.held = null;
+  removeExecutions(ids: number[]) {
+    return this.serialize(async ()=>{
+      const batches = this.data.batchRows().filter(batch=>ids.includes(batch.id));
+      if (batches.length!==new Set(ids).size) throw new Error("部分任务已不存在，请刷新列表");
+      if (this.current && ids.includes(this.current.batch)) await this.abort(this.current.batch);
+      this.data.transaction(()=>{
+        for (const batch of batches) {
+          for (const row of this.data.taskRows(batch.id)) this.clearCapture(row.id);
+          this.data.run("UPDATE batches SET deleted_at=?,control_state='cancelled',finished_at=COALESCE(finished_at,?) WHERE id=?",stamp(),stamp(),batch.id);
+          this.data.run("UPDATE rule_slots SET state='deleted' WHERE batch_id=?",batch.id);
+          if (this.held===batch.id) this.held=null;
         }
       });
       this.kick();
     });
+  }
+  private clearCapture(id: number) {
+    this.data.run("DELETE FROM task_attempts WHERE task_id=?",id);
+    this.data.run("DELETE FROM baseline_reviews WHERE task_id=?",id);
+    this.data.run(`UPDATE tasks SET deleted_at=?,status='cancelled',answer=NULL,answer_html=NULL,sources='[]',mode=NULL,
+      source_status=NULL,environment=NULL,pending_environment=NULL,recapture_method=NULL,model=NULL,conversation_url=NULL,repair_url=NULL,diagnostic=NULL,error=NULL WHERE id=?`,stamp(),id);
   }
   repair() {
     return this.serialize(() => {
@@ -228,7 +202,7 @@ export class Queue {
       AND EXISTS(SELECT 1 FROM tasks t WHERE t.batch_id=b.id AND t.platform='doubao' AND t.deleted_at IS NULL AND t.status IN ('pending','paused'))
       ORDER BY CASE WHEN control_state='running' THEN 0 ELSE 1 END,
       CASE WHEN trigger='schedule' AND actual_at IS NULL THEN scheduled_at ELSE COALESCE(queued_at,created_at) END,
-      library_id,b.id LIMIT 1`);
+      b.id LIMIT 1`);
     if (!batch) return;
     const task = this.data.taskRows(batch.id).reverse().filter(t => ["paused","pending"].includes(t.status))
       .sort((a,b) => Number(b.status === "paused") - Number(a.status === "paused"))[0];

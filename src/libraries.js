@@ -1,5 +1,6 @@
+import {taskEditor} from "./task-editor.js";
 import {versionLink} from "./versions.js";
-import {api,el,button,bar,table,empty,select,message,time} from "./core.js";
+import {api,el,button,bar,table,empty,select,message,time,field} from "./core.js";
 let libraryId = "";
 async function askName(title, initial = "", isQuestion = false) {
   const input = el(isQuestion ? "textarea" : "input",{required:true,maxlength:isQuestion ? 20000 : 100,value:initial});
@@ -36,15 +37,18 @@ export async function libraries(root, refresh) {
   const selected = new Set();
   const input = el("textarea",{rows:4,placeholder:"每行输入一个问题","aria-label":"导入问题"});
   const mutate = async (url, method, body) => { await api(url,method,body); await refresh(); };
-  const queue = button("加入任务列表",async () => {
-    const result = await api("/batches","POST",{libraryId:library.id,...(selected.size ? {questionIds:[...selected]} : {})});
-    await refresh();
-    message(`批次 #${result.id} 已加入任务列表，等待开始`);
-  },"primary",!rows.some(q => q.enabled));
+  const attribute = select([["","未设置"],["核心问题","核心问题"],["非核心问题","非核心问题"]],
+    library.questionSetType ?? "",()=>{},"默认问题集属性");
+  const queue = button("加入任务列表",()=>taskEditor({libraries:all,refresh,initialLibrary:library.id,questionIds:[...selected]}),
+    "primary",!rows.some(q => q.enabled));
   root.append(bar(select(all.map(l => [l.id,l.name]),libraryId,async value => { libraryId=value; await refresh(); },"问题库"),add,
     button("重命名",async () => { const name=await askName("重命名问题库",library.name); if(name) await mutate(path,"PATCH",{name}); }),
     button("清空当前库",async () => { if(confirm(`清空「${library.name}」的 ${rows.length} 条问题？`)) await mutate(path+"/questions","DELETE"); },"danger",!rows.length),
     button("删除当前库",async () => { if(confirm(`删除「${library.name}」及其 ${rows.length} 条问题？`)) await mutate(path,"DELETE"); },"danger")),
+    bar(field("默认问题集属性",attribute),button("保存属性",async ()=>{
+      await mutate(path+"/question-set-type","PUT",{questionSetType:attribute.value || null});
+      message("问题集属性已保存，创建新批次时采用");
+    })),
     history,
     el("section",{},el("h2",{},"导入问题"),input,bar(button("导入",async () => {
       const r=await api(path+"/questions","POST",{text:input.value});

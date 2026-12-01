@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z, ZodError } from "zod";
 import { type Data, exportScope, workbook } from "./data.js";
-import { type Libraries, planSchema } from "./libraries.js";
+import { type Libraries } from "./libraries.js";
 import { type Queue } from "./queue.js";
 
 import { networkProvider, networkSetting } from "./environment.js";
@@ -12,7 +12,24 @@ import { networkProvider, networkSetting } from "./environment.js";
 const id = z.coerce.number().int().positive();
 const ids = z.array(z.number().int().positive()).min(1);
 const name = z.string().trim().min(1).max(100);
+const questionSetType = z.enum(["核心问题","非核心问题"]).nullable();
+const dataType = z.string().regex(/^(?:基线诊断|验收测试|常规监测W[1-9]\d{0,8}D[1-7])$/u,
+  "数据类型应为基线诊断、验收测试或常规监测周期，例如常规监测W1D1").nullable();
 const questionText = z.string().trim().min(1).max(20000);
+
+const selections = z.array(z.object({
+  libraryId:id, questionSetType:questionSetType.unwrap(), runs:z.number().int().min(1).max(1000),
+  questionIds:ids.optional(),
+})).min(1).refine(items=>new Set(items.map(item=>item.libraryId)).size===items.length,"问题集不能重复");
+const setup = z.object({dataType:dataType.unwrap(),libraries:selections});
+const schedule = z.discriminatedUnion("mode",[
+  setup.extend({mode:z.literal("dates"),dates:z.array(z.iso.datetime({offset:true})).min(1)
+    .transform(dates=>[...new Set(dates.map(date=>new Date(date).toISOString()))].sort())}),
+  setup.extend({mode:z.literal("weekly"),weekdays:z.array(z.number().int().min(0).max(6)).min(1).max(7),
+    times:z.array(z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)).min(1).max(1440)}),
+]);
+const ruleInput = z.object({name,enabled:z.boolean(),total:z.number().int().positive().safe().nullable(),config:schedule});
+const labelInput = z.object({dataType:dataType.unwrap(),libraries:z.array(z.object({id,questionSetType:questionSetType.unwrap()})).min(1)});
 
 export async function appFor(data: Data, libraries: Libraries, queue: Queue, port: number, assets = true) {
   const app = Fastify({ bodyLimit: 4 * 1024 * 1024 });
@@ -48,14 +65,20 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     if (!version) return reply.code(404).send({error:"问题集版本不存在"});
     const previous = data.versions(version.libraryId).find(v => v.version === version.version - 1);
     const {batchId} = batchQuery.parse(req.query);
-    const batch = batchId === undefined ? undefined : data.one<{ version_id:number }>("SELECT version_id FROM batches WHERE id=?",batchId);
-    if (batchId !== undefined && batch?.version_id !== version.id) return reply.code(404).send({error:"批次与问题集版本不匹配"});
+    const membership = batchId === undefined ? undefined : data.taskLibraries(batchId).find(l=>l.version_id===version.id);
+    if (batchId !== undefined && !membership) return reply.code(404).send({error:"批次与问题集版本不匹配"});
     return { ...version,previous:previous ? data.version(previous.id)?.questions : null,
-      selectedQuestionIds:batchId === undefined ? null : data.batchQuestionIds(batchId) };
+      selectedQuestionIds:membership ? data.rows<{question_id:number}>("SELECT DISTINCT question_id FROM tasks WHERE task_library_id=? ORDER BY id",membership.id).map(t=>t.question_id) : null };
   });
   app.post("/api/libraries/:id/questions/:qid/move",req => {
     const p = scoped.parse(req.params);
     libraries.move(p.id,p.qid,z.object({direction:z.union([z.literal(-1),z.literal(1)])}).parse(req.body).direction);
+    return {ok:true};
+  });
+  app.put("/api/libraries/:id/question-set-type",req => {
+    const library = libraries.get(params.parse(req.params).id);
+    const value = z.object({questionSetType}).parse(req.body).questionSetType;
+    data.run("UPDATE libraries SET question_set_type=? WHERE id=?",value,library.id);
     return {ok:true};
   });
   app.get("/api/libraries/:id/questions",req => libraries.list(params.parse(req.params).id));
@@ -70,15 +93,61 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     libraries.delete(p.id,p.qid);
     return {ok:true};
   });
-  app.put("/api/libraries/:id/schedule",req => {
+  const readRule = (body: unknown, ruleId?: number) => {
+    const input = ruleInput.parse(body);
+    if (input.config.mode==="weekly" && input.total===null &&
+      !queue.rules.list().some(rule=>rule.id===ruleId && rule.total===null))
+      throw new Error("请填写执行总次数");
+    for (const selection of input.config.libraries) {
+      if (selection.questionIds) throw new Error("定时规则运行问题集中的全部启用问题");
+      const existing = ruleId && queue.rules.list().find(rule=>rule.id===ruleId)?.config.libraries.some(l=>l.libraryId===selection.libraryId);
+      if (!existing) libraries.get(selection.libraryId);
+    }
+    return input;
+  };
+  app.get("/api/schedule-rules",() => queue.rules.list());
+  app.post("/api/schedule-rules",req => {
+    const input = readRule(req.body);
     queue.tick();
-    libraries.schedule(params.parse(req.params).id,planSchema.parse(req.body));
+    return {id:queue.rules.save(input)};
+  });
+  app.put("/api/schedule-rules/:id",req => {
+    const ruleId = params.parse(req.params).id;
+    const input = readRule(req.body,ruleId);
+    queue.tick();
+    return {id:queue.rules.save(input,ruleId)};
+  });
+  app.patch("/api/schedule-rules/:id",req => {
+    const ruleId = params.parse(req.params).id;
+    const {enabled} = z.object({enabled:z.boolean()}).parse(req.body);
+    if (!queue.rules.list().some(rule=>rule.id===ruleId)) throw new Error("定时规则不存在");
+    queue.tick();
+    queue.rules.enable(ruleId,enabled);
+    return {ok:true};
+  });
+  app.delete("/api/schedule-rules/:id",req => {
+    queue.tick();
+    queue.rules.delete(params.parse(req.params).id);
     return {ok:true};
   });
   app.get("/api/batches",() => data.batchRows());
-  app.post("/api/batches",req => {
-    const body = z.object({libraryId:id, questionIds:ids.optional()}).parse(req.body);
-    return {id:queue.create(body.libraryId,body.questionIds)};
+  app.post("/api/batches",req => ({id:queue.createExecution(setup.parse(req.body))}));
+  app.put("/api/batches/:id/export-labels",req => {
+    const batchId = params.parse(req.params).id;
+    const labels = labelInput.parse(req.body);
+    if (!data.one("SELECT id FROM batches WHERE id=? AND deleted_at IS NULL",batchId)) throw new Error("任务不存在");
+    const memberships = data.taskLibraries(batchId);
+    if (labels.libraries.length!==memberships.length || memberships.some(m=>!labels.libraries.some(l=>l.id===m.id)))
+      throw new Error("请为该任务的每个问题集填写属性");
+    data.transaction(()=>{
+      data.run("UPDATE batches SET data_type=? WHERE id=?",labels.dataType,batchId);
+      for (const library of labels.libraries) data.run("UPDATE task_libraries SET question_set_type=? WHERE id=?",library.questionSetType,library.id);
+    });
+    return {ok:true};
+  });
+  app.post("/api/batches/delete",async req => {
+    await queue.removeExecutions(z.object({ids}).parse(req.body).ids);
+    return {ok:true};
   });
   app.post("/api/batches/:id/:action",async req => {
     const p = params.extend({action:z.enum(["start","pause","resume","cancel"])}).parse(req.params);
@@ -88,12 +157,8 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
   app.get("/api/tasks",req => {
     const {batchId,status} = batchQuery.extend({status:z.string().optional()}).parse(req.query);
     const tasks = data.taskRows(batchId).filter(t => !status || status === t.status || status === "anomaly" && ["partial","failed","skipped"].includes(t.status))
-      .map(t => ({id:t.id,batchId:t.batch_id,question:t.question_text,library:t.group_name,status:t.status,error:t.error,attempts:t.attempts}));
+      .map(t => ({id:t.id,batchId:t.batch_id,question:t.question_text,library:t.group_name,status:t.status,error:t.error,attempts:t.attempts,runNumber:t.run_number ?? 1}));
     return tasks;
-  });
-  app.post("/api/tasks/delete",async req => {
-    await queue.remove(z.object({ids}).parse(req.body).ids);
-    return {ok:true};
   });
   app.post("/api/tasks/repair",async () => ({count:await queue.repair()}));
   app.get("/api/missed-slots",() => queue.missed());
@@ -108,25 +173,27 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
   app.post("/api/doubao/login",async () => ({status:await queue.browserAction("login")}));
   app.post("/api/doubao/check",async () => ({status:await queue.collector.check()}));
   app.post("/api/doubao/test",req => queue.browserAction("test",z.object({question:questionText}).parse(req.body).question));
-  app.get("/api/results/batches",() => {
-    const found = new Set(data.results().map(x => x.batchId));
-    return data.batchRows().filter(b => found.has(b.id));
-  });
+  app.get("/api/results/batches",() => data.batchRows().filter(batch=>batch.exportable));
   app.get("/api/results",req => data.results(batchQuery.parse(req.query).batchId)
-    .map(({taskId,batchId,library,question,status,finishedAt}) => ({taskId,batchId,library,question,status,finishedAt})));
+    .map(({taskId,batchId,library,question,status,finishedAt,runNumber}) => ({taskId,batchId,library,question,status,finishedAt,runNumber})));
   app.get("/api/results/:id",(req,reply) => data.getResult(params.parse(req.params).id) ?? reply.code(404).send({error:"结果不存在"}));
-  const exportQuery = batchQuery.extend({includeIp:z.enum(["0","1"]).optional()});
   const getExport = (query: unknown) => {
-    const {batchId,includeIp} = exportQuery.parse(query);
-    return exportScope(data,batchId,includeIp === "1");
+    const {batchId} = batchQuery.parse(query);
+    const records = data.results(batchId);
+    const included = new Set(records.map(row=>row.batchId));
+    const missing = data.batchRows().filter(batch=>included.has(batch.id) &&
+      (!batch.data_type || batch.libraries.some(library=>!library.question_set_type)));
+    if (missing.length) throw Object.assign(new Error("请先补齐导出标签 "+missing.map(batch=>
+      `#${batch.id} ${[!batch.data_type ? "数据类型" : null,...batch.libraries.filter(l=>!l.question_set_type).map(l=>l.name)].filter(Boolean).join("、")}`).join("；")),
+      {statusCode:409});
+    return exportScope(data,batchId,records);
   };
   app.get("/api/export/results.json",(req,reply) => {
     reply.header("Content-Disposition","attachment; filename=seegeo-results.json");
-    return {schemaVersion:4,...getExport(req.query)};
+    return {schemaVersion:5,records:getExport(req.query)};
   });
   app.get("/api/export/results.xlsx",async (req,reply) => {
-    const {records,questionSets,batches} = getExport(req.query);
-    const bytes = await workbook(records,questionSets,batches);
+    const bytes = await workbook(getExport(req.query));
     return reply.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
       .header("Content-Disposition","attachment; filename=seegeo-results.xlsx").send(Buffer.from(bytes));
   });

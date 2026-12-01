@@ -1,18 +1,11 @@
 import type { Question } from "./types.js";
-import { z } from "zod";
 import { type Data, type Library, type Plan } from "./data.js";
-
-export const planSchema = z.object({
-  enabled: z.boolean(),
-  weekdays: z.array(z.number().int().min(0).max(6)).max(7),
-  times: z.array(z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)).max(1440),
-}).refine(p => !p.enabled || p.weekdays.length > 0 && p.times.length > 0, "请选择运行星期和时间");
 
 export class Libraries {
   constructor(private data: Data) {}
   all() {
     return this.data.rows<Library>("SELECT * FROM libraries WHERE deleted_at IS NULL ORDER BY id")
-      .map(l => ({ id: l.id, name: l.name, schedule: l.schedule ? JSON.parse(l.schedule) as Plan : null }));
+      .map(l => ({ id: l.id, name: l.name, enabledCount:this.data.one<{count:number}>("SELECT COUNT(*) count FROM questions WHERE library_id=? AND enabled=1 AND deleted_at IS NULL",l.id)!.count, questionSetType:l.question_set_type, schedule: l.schedule ? JSON.parse(l.schedule) as Plan : null }));
   }
   get(id: number) {
     const lib = this.data.one<Library>("SELECT * FROM libraries WHERE id=? AND deleted_at IS NULL", id);
@@ -80,10 +73,5 @@ export class Libraries {
       this.data.run("UPDATE questions SET deleted_at=?,enabled=0 WHERE library_id=? AND deleted_at IS NULL",now,id);
       if (removeLibrary) this.data.run("UPDATE libraries SET deleted_at=?,schedule=NULL WHERE id=?",now,id);
     });
-  }
-  schedule(id: number, p: Plan, now = Date.now()) {
-    this.get(id);
-    const plan = { enabled: p.enabled, weekdays: [...new Set(p.weekdays)].sort(), times: [...new Set(p.times)].sort() };
-    this.data.run("UPDATE libraries SET schedule=?,cursor=? WHERE id=?",JSON.stringify(plan),now,id);
   }
 }

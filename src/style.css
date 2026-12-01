@@ -68,3 +68,5 @@ dialog::backdrop { background: #20232a35; }
   nav { grid-template-columns: repeat(4,1fr); }
   nav a { text-align: center; padding: 8px 3px; }
 }
+
+#content [hidden], dialog [hidden] { display: none; }

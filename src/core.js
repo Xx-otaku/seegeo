@@ -60,7 +60,7 @@ export function table(headers, rows) {
 }
 const clock = new Intl.DateTimeFormat("zh-CN",{ timeZone:"Asia/Shanghai", year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false });
 export const time = value => value ? clock.format(new Date(value)) : "—";
-const states = { draft:"待开始",queued:"等待执行",pending:"等待执行",running:"执行中",paused:"已暂停",waiting:"等待登录或验证",waiting_login:"等待登录",waiting_verification:"等待验证",succeeded:"采集成功",partial:"采集异常",failed:"采集异常",skipped:"采集异常",uncertain:"待核对",completed:"已完成",cancelled:"已取消" };
+const states = { draft:"待开始",queued:"等待执行",pending:"等待执行",running:"执行中",paused:"已暂停",waiting:"等待登录或验证",waiting_login:"等待登录",waiting_verification:"等待验证",succeeded:"采集成功",partial:"采集异常",failed:"采集异常",skipped:"采集异常",uncertain:"待核对",completed:"已完成",not_run:"未执行",cancelled:"已取消" };
 export const status = value => states[value] || value || "—";
 export function link(url,text) {
   try {

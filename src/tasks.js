@@ -1,89 +1,107 @@
 import {versionLink} from "./versions.js";
-import {api,el,button,bar,table,empty,select,field,message,time,status} from "./core.js";
-let batchFilter = "", taskFilter = "", planLibrary = "", page = 0;
+import {taskEditor} from "./task-editor.js";
+import {api,el,button,bar,table,empty,select,message,time,status} from "./core.js";
+
+let selected = new Set();
+let detail = "";
+let filter = "";
+let page = 0;
 const pageSize = 30;
-const taskSet = new Set();
 const controls = {
   draft:[["开始","start"],["取消","cancel"]], queued:[["暂停","pause"],["取消","cancel"]],
   running:[["暂停","pause"],["取消","cancel"]], paused:[["继续","resume"],["取消","cancel"]],
   waiting:[["验证完成，继续","resume"],["取消","cancel"]],
 };
+
 export async function tasks(root,refresh) {
-  const query = new URLSearchParams({...(batchFilter && {batchId:batchFilter}),...(taskFilter && {status:taskFilter})});
-  const [batches,all,missed,libs] = await Promise.all([
-    api("/batches"),api("/tasks?"+query),api("/missed-slots"),api("/libraries"),
+  const [batches,missed,libraries,rules] = await Promise.all([
+    api("/batches"),api("/missed-slots"),api("/libraries"),api("/schedule-rules"),
   ]);
-  if (!libs.some(l => String(l.id)===planLibrary)) planLibrary = libs[0] ? String(libs[0].id) : "";
-  const run = async (path,body) => { const r=await api(path,"POST",body); await refresh(); return r; };
-  const available = new Set(all.map(t=>t.id));
-  for (const id of taskSet) if (!available.has(id)) taskSet.delete(id);
-  const checkboxes = [];
-  const remove = async ids => {
-    if (!ids.length) return message("请先选择任务",true);
-    const running = all.filter(t => ids.includes(t.id) && t.status === "running").length;
-    if (confirm(`删除 ${ids.length} 条任务及对应结果？其中 ${running} 条正在执行。`)) await run("/tasks/delete",{ids});
+  const visible = batches.filter(batch=>!filter || batch.control_state===filter);
+  selected = new Set([...selected].filter(id=>visible.some(batch=>batch.id===id)));
+  const run = async (path,body) => {const result=await api(path,"POST",body); await refresh(); return result;};
+  const remove = async ids=>{
+    const found = visible.filter(batch=>ids.includes(batch.id));
+    if (!found.length) return message("请先选择要删除的任务",true);
+    const captures=found.reduce((count,batch)=>count+batch.total,0);
+    const active=found.filter(batch=>["running","waiting"].includes(batch.control_state)).length;
+    if (confirm(`删除任务 ${found.map(batch=>"#"+batch.id).join("、")}？涉及 ${captures} 条采集记录，${active} 个任务正在执行或等待验证。`))
+      await run("/batches/delete",{ids});
   };
-  const master = el("input",{type:"checkbox","aria-label":"全选筛选范围",checked:all.length>0 && all.every(t=>taskSet.has(t.id)),disabled:!all.length,onchange:e => {
-    taskSet.clear();
-    if(e.target.checked) for(const t of all) taskSet.add(t.id);
-    for(const checkbox of checkboxes) checkbox.checked = e.target.checked;
-  }});
-  master.indeterminate = taskSet.size>0 && !master.checked;
-  if (page * pageSize >= all.length) page = Math.max(0,Math.ceil(all.length/pageSize)-1);
-  const plan = libs.find(l => String(l.id) === planLibrary);
-  const settings = el("section",{},el("h2",{},"定时计划"));
-  if (plan) {
-    const active = el("input",{type:"checkbox",checked:!!plan.schedule?.enabled});
-    const weekdays = ["日","一","二","三","四","五","六"].map((d,i) => {
-      const checkbox = el("input",{type:"checkbox",value:i,checked:plan.schedule?.weekdays.includes(i) ?? false});
-      return {checkbox,label:el("label",{class:"toggle"},checkbox,"周"+d)};
-    });
-    const times = el("input",{type:"text",value:plan.schedule?.times.join("，") || "",placeholder:"09:00，14:00，20:00"});
-    settings.append(bar(select(libs.map(l=>[l.id,l.name]),planLibrary,async v => { planLibrary=v; await refresh(); },"计划所属问题库"),
-      el("label",{class:"toggle"},active,"启用定时采集")),
-      bar(weekdays.map(w => w.label)),bar(field("采集时间（北京时间）",times),button("保存计划",async () => {
-        await api(`/libraries/${plan.id}/schedule`,"PUT",{enabled:active.checked,weekdays:weekdays.filter(w=>w.checkbox.checked).map(w=>Number(w.checkbox.value)),times:times.value.split(/[，,\s]+/).filter(Boolean)});
-        await refresh();
-        message("计划已保存");
-      },"primary")));
-  } else settings.append(empty("创建问题库后可设置定时计划。"));
-  const chosen = new Set();
-  const replay = async ids => {
-    if (!ids.length) return message("请选择要执行的错过时段",true);
+  const master=el("input",{type:"checkbox","aria-label":"全选筛选范围",disabled:!visible.length});
+  const checks=new Map();
+  function updateChecks() {
+    master.checked=visible.length>0 && selected.size===visible.length;
+    master.indeterminate=selected.size>0 && !master.checked;
+    for (const [id,check] of checks) check.checked=selected.has(id);
+  }
+  master.addEventListener("change",()=>{ selected=new Set(master.checked?visible.map(batch=>batch.id):[]); updateChecks(); });
+  const rows = visible.map(batch=>{
+    const check=el("input",{type:"checkbox","aria-label":`选择任务 #${batch.id}`,onchange:e=>{
+      if(e.target.checked) selected.add(batch.id); else selected.delete(batch.id);
+      updateChecks();
+    }});
+    checks.set(batch.id,check);
+    const links = batch.libraries.map(library=>el("div",{},library.name+" ",
+      library.question_set_type ?? "",library.reason ? " · "+library.reason : ` · ${library.selected_count} 题 × ${library.runs} 次`,
+      library.version_id ? versionLink(library.version_id,`v${library.version}`,batch.id) : null));
+    return [check,"#"+batch.id,batch.data_type ?? "待补标签",links,time(batch.scheduled_at),
+      `${batch.done} / ${batch.total}`,status(batch.control_state),bar(
+        button("详情",async()=>{detail=String(batch.id);page=0;await refresh();},"text-button"),
+        batch.exportable ? el("a",{class:"button",href:`#data?task=${batch.id}`},"导出") : null,
+        (controls[batch.control_state] ?? []).map(([label,action])=>button(label,async()=>{
+          if(action==="cancel" && !confirm("取消该任务？")) return;
+          await run(`/batches/${batch.id}/${action}`);
+        },action==="start"?"primary":"")),
+        button("删除",()=>remove([batch.id]),"danger"))];
+  });
+  updateChecks();
+
+  const detailBatch=batches.find(batch=>String(batch.id)===detail);
+  const captures=detailBatch ? await api("/tasks?batchId="+detail) : [];
+  const configEditor = rule=>taskEditor({libraries,refresh,rule,timed:true});
+  const pending = new Set();
+  const replay = async ids=>{
+    if (!ids.length) return message("请先选择错过的时段",true);
     const result = await run("/missed-slots/replay",{ids});
-    message(`已入队 ${result.batches.length} 轮${result.skipped.length ? `，${result.skipped.length} 轮无法执行` : ""}`);
+    message(`已处理 ${result.batches.length} 个时段${result.skipped.length?`，${result.skipped.length} 个无法执行`:""}`);
   };
+
   root.append(
-    el("section",{},bar(el("h2",{},"批次"),button("刷新",refresh),button("一键重采异常",async () => {
-      const r=await run("/tasks/repair"); message(`已排队 ${r.count} 条异常任务`);
-    },"primary")),
-    batches.length ? table(["批次","问题库","版本 / 选题","原定","实际开始","进度","状态","操作"],batches.map(b => [
-      "#"+b.id,b.library_name || "历史批次",
-      b.version_id ? versionLink(b.version_id,`v${b.library_version} · ${b.selected_count}/${b.version_total} 题`,b.id) : "历史未记录",time(b.scheduled_at),time(b.actual_at),`${b.done} / ${b.total}`,status(b.control_state),
-      bar((controls[b.control_state] ?? []).map(([label,action])=>button(label,async () => {
-        if(action === "cancel" && !confirm("取消这轮采集？")) return;
-        await run(`/batches/${b.id}/${action}`);
-      },action === "start" ? "primary" : ""))),
-    ])) : empty("在问题库中选择「加入任务列表」创建批次。")),
-    el("section",{},el("h2",{},"采集任务"),bar(
-      select([["","全部批次"],...batches.map(b=>[b.id,"#"+b.id+" "+(b.library_name||"历史批次")])],batchFilter,async v=>{batchFilter=v;page=0;taskSet.clear();await refresh()},"筛选批次"),
-      select([["","全部状态"],...["pending","running","paused","succeeded","anomaly","cancelled"].map(v=>[v,v==="anomaly"?"采集异常":status(v)])],taskFilter,async v=>{taskFilter=v;page=0;taskSet.clear();await refresh()},"筛选状态"),
-      el("label",{class:"toggle"},master,`全选筛选结果（${all.length}）`),button("删除所选",()=>remove([...taskSet]),"danger")),
-    all.length ? table(["选","批次","问题","状态","尝试","异常","操作"],all.slice(page*pageSize,(page+1)*pageSize).map(t=>{
-      const checkbox=el("input",{type:"checkbox",checked:taskSet.has(t.id),"aria-label":"选择任务 "+t.id,onchange:e=>{
-        if(e.target.checked) taskSet.add(t.id); else taskSet.delete(t.id);
-        master.checked=taskSet.size===all.length;
-        master.indeterminate=taskSet.size>0 && !master.checked;
-      }});
-      checkboxes.push(checkbox);
-      return [checkbox,"#"+t.batchId,t.question,status(t.status),String(t.attempts),t.error,button("删除",()=>remove([t.id]),"danger")];
-    })) : empty("当前筛选没有任务。"),
-    all.length>pageSize ? bar(button("上一页",async()=>{page--;await refresh();},"",page===0),`第 ${page+1} 页`,button("下一页",async()=>{page++;await refresh();},"",(page+1)*pageSize>=all.length)) : null),
-    settings,
-    el("section",{},bar(el("h2",{},"错过的计划"),button("执行所选",()=>replay([...chosen]),"primary",!missed.some(s=>!s.batch_id&&!s.reason))),
-      missed.length ? table(["选","问题库","原定时间","状态","操作"],missed.map(s => [
-        el("input",{type:"checkbox",disabled:!!s.batch_id||!!s.reason,"aria-label":`选择 ${s.library_name} ${time(s.planned_at)}`,onchange:e=>e.target.checked?chosen.add(s.id):chosen.delete(s.id)}),
-        s.library_name,time(s.planned_at),s.batch_id ? `补跑批次 #${s.batch_id}` : (s.reason || "已错过"),
-        button("开始执行",()=>replay([s.id]),"",!!s.batch_id||!!s.reason),
-      ])) : empty("暂无错过的计划。")));
+    el("section",{},bar(el("h2",{},"执行任务"),button("新建手动任务",()=>taskEditor({libraries,refresh}),"primary",!libraries.length),
+      button("刷新",refresh),button("一键重采异常",async()=>{
+        const result=await run("/tasks/repair"); message(`已排队 ${result.count} 条采集记录`);
+      })),
+      bar(select([["","全部状态"],...["draft","queued","running","paused","waiting","completed","not_run","cancelled"].map(v=>[v,status(v)])],
+        filter,async value=>{filter=value;await refresh();},"筛选任务状态"),
+      el("label",{class:"toggle"},master,`全选筛选结果（${visible.length}）`),button("删除所选",()=>remove([...selected]),"danger")),
+      rows.length?table(["选","任务编号","数据类型","问题集","原定时间","进度","状态","操作"],rows):empty("当前范围没有任务。")),
+    detailBatch ? el("section",{},bar(el("h2",{},`任务 #${detail} 采集记录`),button("关闭详情",async()=>{detail="";await refresh();})),
+      captures.length ? table(["问题集","问题","第几次","状态","尝试","异常"],captures.slice(page*pageSize,(page+1)*pageSize).map(r=>[
+        r.library,r.question,r.runNumber,status(r.status),r.attempts,r.error,
+      ])) : empty("该任务没有采集记录。"),
+      captures.length>pageSize ? bar(button("上一页",async()=>{page--;await refresh();},"",page===0),
+        `第 ${page+1} 页`,button("下一页",async()=>{page++;await refresh();},"",(page+1)*pageSize>=captures.length)) : null) : null,
+    el("section",{},bar(el("h2",{},"定时规则"),button("新建定时规则",()=>configEditor(null),"primary",!libraries.length)),
+      rules.length ? table(["规则","问题集","排期","下次执行","已计入 / 总次数","状态","操作"],rules.map(rule=>[
+        rule.name,rule.config.libraries.map(item=>`${libraries.find(l=>l.id===item.libraryId)?.name ?? "已删除问题集"}（每题 ${item.runs} 次）`).join("、"),
+        rule.config.mode==="weekly" ? `周${rule.config.weekdays.map(day=>["日","一","二","三","四","五","六"][day]).join("、")} ${rule.config.times.join("、")}`
+          : rule.config.dates.map(time).join("、"),
+        time(rule.next),`${rule.used} / ${rule.total ?? "持续"}`,
+        rule.missing ? "待补配置" : !rule.enabled ? "已暂停" : rule.next ? "已启用" : "无剩余时段",
+        bar(button("编辑",()=>configEditor(rule)),button(rule.enabled?"暂停":"启用",async()=>{
+          await api(`/schedule-rules/${rule.id}`,"PATCH",{enabled:!rule.enabled});await refresh();
+        }),button("删除",async()=>{
+          if (confirm(`删除定时规则「${rule.name}」？已有任务保留。`)) {
+            await api(`/schedule-rules/${rule.id}`,"DELETE");await refresh();
+          }
+        },"danger")),
+      ])) : empty("还没有定时规则。")),
+    el("section",{},bar(el("h2",{},"错过或未执行的时段"),button("执行所选",()=>replay([...pending]),"primary",!missed.some(slot=>slot.canReplay))),
+      missed.length?table(["选","规则","原定时间","状态","操作"],missed.map(slot=>[
+        el("input",{type:"checkbox",disabled:!slot.canReplay,"aria-label":`选择 ${slot.library_name} ${time(slot.planned_at)}`,
+          onchange:e=>e.target.checked?pending.add(slot.id):pending.delete(slot.id)}),
+        slot.library_name,time(slot.planned_at),slot.batch_id ? `#${slot.batch_id} · ${slot.reason ?? "已补跑"}` : slot.reason || "待补配置",
+        button("开始执行",()=>replay([slot.id]),"",!slot.canReplay),
+      ])):empty("暂无相关时段。")));
 }

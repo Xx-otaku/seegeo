@@ -41,7 +41,7 @@ test("API isolates libraries, snapshots questions and exports matched XLSX/JSON 
   const host = "127.0.0.1:4317";
   const state = await app.inject({url:"/api/state",headers:{host}});
   const token = state.json().token;
-  const send = (url:string,method:"GET"|"POST"|"PATCH"|"DELETE" = "GET",payload?:object) =>
+  const send = (url:string,method:"GET"|"POST"|"PATCH"|"DELETE"|"PUT" = "GET",payload?:object) =>
     app.inject({url,method,headers:{host,"x-seegeo-token":token},payload});
   try {
     assert.equal((await app.inject({url:"/api/libraries",method:"POST",headers:{host},payload:{name:"A"}})).statusCode,403);
@@ -50,7 +50,12 @@ test("API isolates libraries, snapshots questions and exports matched XLSX/JSON 
     const b = (await send("/api/libraries","POST",{name:"B"})).json().id;
     assert.deepEqual((await send(`/api/libraries/${a}/questions`,"POST",{text:"同一个问题\n\n同一个问题\n第二题"})).json(),{added:2,skipped:1});
     assert.deepEqual((await send(`/api/libraries/${b}/questions`,"POST",{text:"同一个问题"})).json(),{added:1,skipped:0});
-    const batch = (await send("/api/batches","POST",{libraryId:a})).json().id;
+    assert.equal((await send(`/api/libraries/${a}/question-set-type`,"PUT",{questionSetType:"核心问题"})).statusCode,200);
+    const batch = (await send("/api/batches","POST",{dataType:"基线诊断",libraries:[{libraryId:a,questionSetType:"核心问题",runs:1}]})).json().id;
+    assert.equal(data.batchRows()[0].question_set_type,"核心问题");
+    await send(`/api/libraries/${a}/question-set-type`,"PUT",{questionSetType:"非核心问题"});
+    assert.equal(data.batchRows()[0].question_set_type,"核心问题");
+    assert.equal((await send(`/api/batches/${batch}/export-labels`,"PUT",{dataType:"常规监测W1D1",libraries:[{id:data.taskLibraries(batch)[0].id,questionSetType:"核心问题"}]})).statusCode,200);
     const initial = data.taskRows(batch);
     assert.equal(initial.length,2);
     assert.equal(data.batchRows()[0].control_state,"draft");
@@ -59,37 +64,33 @@ test("API isolates libraries, snapshots questions and exports matched XLSX/JSON 
     await send(`/api/batches/${batch}/start`,"POST");
     await until(() => data.batchRows()[0].control_state === "completed");
     const result = (await send(`/api/export/results.json?batchId=${batch}`)).json();
-    assert.equal(result.schemaVersion,4);
-    assert.equal(result.records[1].question,"同一个问题");
-    assert.equal(result.records[1].questionSetVersion,1);
-    assert.deepEqual(result.questionSets[0].questions.map((q: {text:string})=>q.text),["同一个问题","第二题"]);
-    assert.deepEqual(result.batches[0].selectedQuestionIds,initial.map(q=>q.question_id).reverse());
-    assert.deepEqual(result.records[1].sources.map((s: {kind:string;url:string}) => [s.kind,s.url]),[
-      ["citation","https://example.org/story"], ["search","https://example.org/search"],
-      ["citation","https://example.org/second-reference"],
-    ]);
-    assert.equal(result.records[1].citations[0].url,"https://example.org/story");
-    assert.equal(result.records[1].searchSources[0].url,"https://example.org/search");
+    assert.equal(result.schemaVersion,5);
+    assert.deepEqual(Object.keys(result).sort(),["records","schemaVersion"]);
+    const row=result.records[1];
+    assert.deepEqual(row,{
+      dataType:"常规监测W1D1",questionSetType:"核心问题",
+      startedAt:data.getResult(initial[1].id)?.startedAt,finishedAt:data.getResult(initial[1].id)?.finishedAt,
+      platform:"豆包",question:"同一个问题",answer:"正文",
+      searchUrls:["https://example.org/search"],
+      citationUrls:["https://example.org/story","https://example.org/second-reference"],
+      conversationUrl:"https://www.doubao.com/chat/test",
+    });
     const response = await send(`/api/export/results.xlsx?batchId=${batch}`);
     const book = new ExcelJS.Workbook();
     await book.xlsx.load(response.rawPayload as unknown as ExcelJS.Buffer);
-    const versions = book.getWorksheet("问题集版本")!;
-    assert.equal(versions.getRow(2).getCell(9).text,"同一个问题");
-    assert.equal(versions.getRow(2).getCell(11).value,true);
+    assert.deepEqual(book.worksheets.map(sheet=>sheet.name),["回答"]);
     const answers = book.getWorksheet("回答")!;
-    assert.equal(answers.getRow(1).getCell(8).text,"正文引用 URL");
-    assert.equal(answers.getRow(3).getCell(8).text,"https://example.org/story\nhttps://example.org/second-reference");
-    assert.equal(answers.getRow(3).getCell(9).text,"https://example.org/search");
-    const sources = book.getWorksheet("信源")!;
-    assert.deepEqual([5,6,7].map(i => [sources.getRow(i).getCell(1).value,sources.getRow(i).getCell(7).text]),[
-      [result.records[1].taskId,"https://example.org/search"],
-      [result.records[1].taskId,"https://example.org/story"],
-      [result.records[1].taskId,"https://example.org/second-reference"],
+    assert.deepEqual((answers.getRow(1).values as string[]).slice(1),[
+      "数据类型","问题集属性","开始时间","结束时间","AI 平台","问题","正文","搜索 URL","正文引用 URL","会话链接",
+    ]);
+    assert.deepEqual((answers.getRow(3).values as string[]).slice(1),[
+      row.dataType,row.questionSetType,row.startedAt,row.finishedAt,row.platform,row.question,row.answer,
+      row.searchUrls.join("\n"),row.citationUrls.join("\n"),row.conversationUrl,
     ]);
     await send(`/api/libraries/${a}`,"DELETE");
     assert.equal(data.results(batch).length,2);
-    await send("/api/tasks/delete","POST",{ids:[initial[0].id]});
-    assert.equal(data.results(batch).length,1);
+    await send("/api/batches/delete","POST",{ids:[batch]});
+    assert.equal(data.results(batch).length,0);
     assert.equal((await send("/api/baseline")).statusCode,404);
   } finally {
     await queue.stop();
@@ -103,7 +104,8 @@ test("schedule records missed slots, does not start drafts, and replays exactly 
     const a=libraries.save("A"),b=libraries.save("B");
     for (const id of [a,b]) {
       libraries.import(id,"一题");
-      libraries.schedule(id,{enabled:true,weekdays:[0,1,2,3,4,5,6],times:["09:00","14:00"]},Date.parse("2026-11-29T00:00:00Z"));
+      queue.rules.save({name:"规则 "+id,enabled:true,total:4,config:{mode:"weekly",weekdays:[0,1,2,3,4,5,6],times:["09:00","14:00"],
+        dataType:"常规监测W1D1",libraries:[{libraryId:id,questionSetType:"核心问题",runs:1}]}},undefined,Date.parse("2026-11-29T00:00:00Z"));
     }
     const draft=queue.create(a);
     queue.tick(Date.parse("2026-11-29T05:59:58Z"));
@@ -169,11 +171,14 @@ test("deleting an active task fences a late capture and leaves the next task run
     const first=data.taskRows(b).at(-1)!;
     await queue.action(b,"start");
     await until(()=>queue.current?.id===first.id);
-    await queue.remove([first.id]);
+    const next=queue.create(l);
+    await queue.action(next,"start");
+    await queue.removeExecutions([b]);
     settle(capture("迟到结果"));
     await until(()=>data.batchRows()[0].control_state==="completed");
     assert.equal(data.getResult(first.id),undefined);
-    assert.equal(data.results(b).length,1);
+    assert.equal(data.results(b).length,0);
+    assert.equal(data.results(next).length,2);
     assert.equal(data.attempts(first.id).length,0);
   } finally {
     await queue.stop();
@@ -196,7 +201,7 @@ test("v6 migration archives other platforms and retains paused Doubao snapshots"
   old.close();
   const data=new Data(path);
   try {
-    assert.equal(data.one<{user_version:number}>("PRAGMA user_version")?.user_version,8);
+    assert.equal(data.one<{user_version:number}>("PRAGMA user_version")?.user_version,10);
     assert.deepEqual(new Libraries(data).all().map(l=>l.name).sort(),["A","默认问题库"]);
     assert.ok(readdirSync(join(folder,"backups")).some(name=>name.startsWith("before-v7")));
     assert.equal(data.batchRows()[0].control_state,"paused");
@@ -232,7 +237,7 @@ test("版本按库独立编号，保留整库题序、启停和原批次选题",
   } finally { data.close(); }
 });
 
-test("补采保留原环境，采纳新回答才替换，导出默认隐藏完整 IP", async () => {
+test("补采保留原环境，采纳新回答才替换，精简导出不包含环境字段", async () => {
   const {exportScope}=await import("../server/data.js");
   const environment = (ip: string): NonNullable<Capture["environment"]> => ({
     observedAt:"2026-11-29T00:00:00Z",timeZone:"Asia/Shanghai",client:"豆包网页版",
@@ -263,8 +268,7 @@ test("补采保留原环境，采纳新回答才替换，导出默认隐藏完�
     assert.equal(data.getResult(task.id)?.recaptureMethod,"original_conversation");
     assert.equal(data.getResult(task.id)?.environment?.network.ip,initialIp);
     assert.equal(data.getResult(task.id)?.startedAt,original.startedAt);
-    assert.equal(exportScope(data,batch).records[0].environment?.network.ip,undefined);
-    assert.equal(exportScope(data,batch,true).records[0].environment?.network.ip,initialIp);
+    assert.equal(Object.hasOwn(exportScope(data,batch)[0],"environment"),false);
     data.patchTask(task.id,{status:"partial"});
     replace=true;
     await queue.repair();
@@ -278,4 +282,78 @@ test("补采保留原环境，采纳新回答才替换，导出默认隐藏完�
     await queue.stop();
     data.close();
   }
+});
+
+test("66 条多库采集独立保存，两个导出格式按题读取任务的问题集属性",async()=>{
+  const {data,libraries,queue}=setup();
+  const app=await appFor(data,libraries,queue,4317,false);
+  const host="localhost:4317";
+  try {
+    const core=libraries.save("核心库"), extra=libraries.save("非核心库");
+    for (const [lib,total] of [[core,12],[extra,30]]) libraries.import(lib,Array.from({length:total},(_,i)=>"第 "+i+" 题").join("\n"));
+    const id=queue.createExecution({dataType:"验收测试",libraries:[
+      {libraryId:core,questionSetType:"核心问题",runs:3},{libraryId:extra,questionSetType:"非核心问题",runs:1},
+    ]});
+    assert.equal(data.taskRows(id).length,66);
+    assert.deepEqual(data.taskRows(id).filter(t=>t.question_text==="第 0 题").map(t=>t.run_number).sort(),[1,1,2,3]);
+    await queue.action(id,"start");
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    const json=(await app.inject({url:`/api/export/results.json?batchId=${id}`,headers:{host}})).json();
+    assert.equal(json.records.filter((r:{questionSetType:string})=>r.questionSetType==="核心问题").length,36);
+    assert.equal(json.records.filter((r:{questionSetType:string})=>r.questionSetType==="非核心问题").length,30);
+    const xlsx=await app.inject({url:`/api/export/results.xlsx?batchId=${id}`,headers:{host}});
+    const book=new ExcelJS.Workbook();
+    await book.xlsx.load(xlsx.rawPayload as unknown as ExcelJS.Buffer);
+    const sheet=book.getWorksheet("回答")!;
+    assert.equal(sheet.rowCount,67);
+    for (const [index,row] of json.records.entries()) assert.equal(sheet.getRow(index+2).getCell(2).text,row.questionSetType);
+    const legacy=queue.create(core);
+    data.completeTask(data.taskRows(legacy)[0].id,capture());
+    assert.equal((await app.inject({url:"/api/export/results.json",headers:{host}})).statusCode,409);
+    assert.equal((await app.inject({url:`/api/export/results.xlsx?batchId=${legacy}`,headers:{host}})).statusCode,409);
+  } finally {
+    await queue.stop();
+    await app.close();
+    data.close();
+  }
+});
+
+test("固定排期的同日标签、暂停及改期计数，部分与全部问题集不可用",async()=>{
+  const {data,libraries,queue}=setup();
+  const when=(value:string)=>Date.parse(value+"+08:00");
+  const start=when("2026-11-29T08:59:59");
+  try {
+    const core=libraries.save("核心"), extra=libraries.save("非核心");
+    for (const libraryId of [core,extra]) libraries.import(libraryId,"一题");
+    const config={mode:"dates" as const,dataType:"常规监测W1D7",
+      dates:["2026-11-29T09:00:00+08:00","2026-11-29T09:01:00+08:00","2026-11-29T09:02:00+08:00"],
+      libraries:[{libraryId:core,questionSetType:"核心问题" as const,runs:1},{libraryId:extra,questionSetType:"非核心问题" as const,runs:1}]};
+    const id=queue.rules.save({name:"分类",enabled:true,total:null,config},undefined,start);
+    queue.tick(start);
+    queue.tick(start+2000);
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    libraries.clear(extra,true);
+    queue.tick(when("2026-11-29T09:00:59"));
+    assert.equal(queue.rules.list()[0].used,1);
+    queue.tick(when("2026-11-29T09:01:01"));
+    const second=data.batchRows()[0];
+    assert.equal(second.data_type,"常规监测W1D7");
+    assert.equal(second.libraries[1].reason,"问题集已删除");
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    queue.rules.enable(id,false,when("2026-11-29T09:01:03"));
+    queue.tick(when("2026-11-29T09:02:01"));
+    assert.equal(queue.rules.list()[0].used,2);
+    queue.rules.save({name:"分类",enabled:true,total:null,config:{...config,dates:["2026-11-30T09:00:00+08:00"]}},id,when("2026-11-29T09:02:01"));
+    assert.equal(queue.rules.list()[0].total,3);
+    libraries.clear(core,false);
+    queue.tick(when("2026-11-30T08:59:59"));
+    queue.tick(when("2026-11-30T09:00:01"));
+    assert.equal(data.batchRows()[0].control_state,"not_run");
+    assert.equal(data.batchRows()[0].data_type,"常规监测W2D1");
+    assert.equal(queue.rules.list()[0].used,3);
+    const notRun=data.batchRows()[0].id;
+    await queue.removeExecutions([notRun]);
+    assert.equal(queue.rules.list()[0].used,3);
+    assert.equal(data.batchRows().some(b=>b.id===notRun),false);
+  } finally { await queue.stop(); data.close(); }
 });
