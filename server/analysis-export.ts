@@ -125,7 +125,7 @@ export class AnalysisExport {
     return this.settings();
   }
 
-  start(records: Records, brand: Brand) {
+  start(records: Records, brand: Brand, publicationLinks: string[] = []) {
     if (this.active) throw analysisError(409, "已有分析任务正在处理，请等待完成。");
     if (!records.length) throw analysisError(400, "这个范围没有可导出的采集记录。");
     if (!this.worker.ready()) throw analysisError(503, "分析环境未就绪，请运行 Setup.command。");
@@ -136,18 +136,18 @@ export class AnalysisExport {
     const job: Job = {id:randomUUID(), status:"running", progress:{phase:"analyzing",completed:0,total:records.length}};
     this.jobs.set(job.id,job);
     const controller = new AbortController();
-    const completion = this.run(job, records, {deepseekKey,dashscopeKey,endpoint}, brand, controller.signal);
+    const completion = this.run(job, records, {deepseekKey,dashscopeKey,endpoint}, brand, controller.signal, publicationLinks);
     this.active = {controller,completion};
     return {id:job.id,status:job.status,progress:job.progress};
   }
 
-  private async run(job: Job, records: Records, credentials: Credentials, brand: Brand, signal: AbortSignal) {
+  private async run(job: Job, records: Records, credentials: Credentials, brand: Brand, signal: AbortSignal, publicationLinks: string[]) {
     try {
       job.folder = await mkdtemp(join(this.folder,"job-"));
       const input = join(job.folder,"source.json");
       const output = join(job.folder,analysisFilename);
       try {
-        await writeFile(input, JSON.stringify({schemaVersion:5,records}), {mode:0o600});
+        await writeFile(input, JSON.stringify({schemaVersion:5,records,publicationLinks}), {mode:0o600});
         signal.throwIfAborted();
         await this.worker.run(input,output,join(this.folder,"cache.sqlite3"),credentials,brand,signal,event => {
           if (event.total === records.length && event.completed >= job.progress.completed &&

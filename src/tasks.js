@@ -11,7 +11,7 @@ const pageSize = 30;
 const controls = {
   draft:[["开始","start"],["取消","cancel"]], queued:[["暂停","pause"],["取消","cancel"]],
   running:[["暂停","pause"],["取消","cancel"]], paused:[["继续","resume"],["取消","cancel"]],
-  waiting:[["验证完成，继续","resume"],["取消","cancel"]],
+  waiting:[["继续","resume"],["取消","cancel"]],
 };
 
 export async function tasks(root,refresh) {
@@ -56,6 +56,7 @@ export async function tasks(root,refresh) {
       `${batch.done} / ${batch.total}`,status(batch.control_state),bar(
         button("详情",async()=>{detail=String(batch.id);page=0;await refresh();},"text-button"),
         batch.exportable ? el("a",{class:"button",href:`#data?task=${batch.id}`},"导出") : null,
+        batch.control_state === "waiting" ? button("打开豆包登录或验证窗口",()=>run("/doubao/login")) : null,
         (controls[batch.control_state] ?? []).map(([label,action])=>button(label,async()=>{
           if(action==="cancel" && !confirm("取消该任务？")) return;
           await run(`/batches/${batch.id}/${action}`);

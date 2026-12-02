@@ -130,17 +130,22 @@ test("schedule records missed slots, does not start drafts, and replays exactly 
   }
 });
 test("source failure gets three retries, pauses for login and repairs the original task",async () => {
-  let count=0,repair=false;
+  let count=0,verificationWindows=0,repair=false;
   const restore=async () => {
     if (repair) return capture("待补正文");
     count++;
     return capture("待补正文","failed");
   };
-  const {data,libraries,queue}=setup(async ()=>{
+  const {data,libraries,queue,collector}=setup(async ()=>{
     count++;
     if (count===1) throw new CollectorError("需要验证","verification");
     return capture("待补正文","failed");
   },restore);
+  collector.login=async ()=>{
+    assert.equal(data.batchRows()[0].control_state,"waiting");
+    verificationWindows++;
+    return "ready";
+  };
   try {
     const l=libraries.save("A"); libraries.import(l,"一题\n二题");
     const b=queue.create(l);
@@ -148,6 +153,7 @@ test("source failure gets three retries, pauses for login and repairs the origin
     await until(()=>data.batchRows()[0].control_state==="waiting");
     const first=data.taskRows(b).at(-1)!;
     assert.equal(first.automatic_retries,0);
+    assert.equal(verificationWindows,1);
     await queue.action(b,"resume");
     await until(()=>data.batchRows()[0].control_state==="completed");
     assert.equal(data.task(first.id)?.status,"partial");
@@ -159,6 +165,63 @@ test("source failure gets three retries, pauses for login and repairs the origin
     assert.equal(data.taskRows(b).length,2);
     assert.equal(data.getResult(first.id)?.answer,"待补正文");
     assert.ok(data.getResult(first.id)?.recapturedAt);
+  } finally {
+    await queue.stop();
+    data.close();
+  }
+});
+test("logout suspends the original batch without opening a window or using a retry",async () => {
+  let tries=0, opened=0, ready=false;
+  const {data,libraries,queue,collector}=setup(async()=>{
+    if (++tries===1) throw new CollectorError("登录已失效","login",true);
+    return capture();
+  });
+  collector.login=async()=>{ opened++; ready=true; return "ready"; };
+  const queueCollector: typeof queue.collector = queue.collector;
+  queueCollector.check=async()=>ready ? "ready" : "login";
+  try {
+    const library=libraries.save("登录恢复");
+    libraries.import(library,"第一题\n第二题");
+    const batch=queue.create(library);
+    await queue.action(batch,"start");
+    await until(()=>data.batchRows()[0].control_state==="waiting");
+    const first=data.taskRows(batch).at(-1)!;
+    assert.equal(first.status,"waiting_login");
+    assert.equal(first.automatic_retries,0);
+    assert.equal(opened,0);
+    await assert.rejects(queue.action(batch,"resume"),/请先.*登录/);
+    await queue.browserAction("login");
+    await queue.action(batch,"resume");
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    assert.equal(tries,3);
+    assert.ok(data.taskRows(batch).every(task=>task.status==="succeeded"));
+  } finally {
+    await queue.stop();
+    data.close();
+  }
+});
+test("repair saves newly confirmed text when the original sources still need review", async () => {
+  let sent = 0;
+  const {data,libraries,queue}=setup(async()=>{ sent++; return capture(); },
+    async()=>capture("确认完成的正文","failed"));
+  try {
+    const library=libraries.save("恢复正文");
+    libraries.import(library,"原问题\n另外的问题");
+    const batch=queue.create(library);
+    data.run("UPDATE batches SET control_state='completed', finished_at=? WHERE id=?",new Date().toISOString(),batch);
+    const [other, original]=data.taskRows(batch);
+    data.patchTask(other.id,{status:"failed"});
+    data.patchTask(original.id,{status:"partial",phase:"submitted",answer:"之前保存的未确认正文",
+      conversation_url:"https://www.doubao.com/chat/test"});
+    assert.equal(await queue.repair([original.id]),1);
+    await until(()=>data.batchRows()[0].control_state==="completed");
+    const task=data.task(original.id)!;
+    assert.equal(task.phase,"completed");
+    assert.equal(task.status,"partial");
+    assert.equal(task.answer,"确认完成的正文");
+    assert.equal(task.source_status,"failed");
+    assert.equal(sent,0);
+    assert.equal(data.task(other.id)?.status,"failed");
   } finally {
     await queue.stop();
     data.close();
@@ -515,5 +578,46 @@ test("批量导出按任务排序，保留重复采集并校验所选历史任�
     await queue.stop();
     await app.close();
     data.close();
+  }
+});
+
+test("publication links group by registrable domain and flow into the private analysis input", async () => {
+  const {data,libraries,queue}=setup();
+  const folder=await mkdtemp(join(tmpdir(),"seegeo-publication-"));
+  let input: {publicationLinks:string[]} | undefined;
+  const analysis=new AnalysisExport(folder,{ready:()=>true,run:async source=>{
+    input=JSON.parse(await readFile(source,"utf8"));
+  }});
+  const app=await appFor(data,libraries,queue,4317,false,analysis);
+  const host="127.0.0.1:4317";
+  const {token}=(await app.inject({url:"/api/state",headers:{host}})).json();
+  const send=(path:string, method:"POST"|"GET"|"PATCH"|"PUT"|"DELETE"="GET",payload?:object)=>
+    app.inject({url:"/api/"+path,method,headers:{host,"x-seegeo-token":token},payload});
+  try {
+    const created=await send("publication-links","POST",{url:"https://news.example.co.uk/Article?q=1"});
+    assert.equal(created.statusCode,200);
+    const {id}=created.json();
+    assert.deepEqual((await send("publication-links")).json(),[{id,url:"https://news.example.co.uk/Article?q=1",domain:"example.co.uk"}]);
+    assert.equal((await send("publication-links","POST",{url:"https://news.example.co.uk/Article?q=1"})).statusCode,400);
+    assert.equal((await send(`publication-links/${id}`,"PATCH",{url:"https://www.example.org/story"})).statusCode,200);
+    const library=libraries.save("投放验证");
+    libraries.import(library,"一题");
+    const batch=queue.create(library);
+    const row=data.taskRows(batch)[0];
+    data.completeTask(row.id,capture());
+    data.run("UPDATE batches SET data_type='基线诊断', control_state='completed', finished_at=? WHERE id=?",new Date().toISOString(),batch);
+    data.run("UPDATE task_libraries SET question_set_type='核心问题' WHERE batch_id=?",batch);
+    await send("export/analysis-settings","PUT",{deepseekKey:"fake",dashscopeKey:"fake",endpoint:"https://test.maas.aliyuncs.com/compatible-mode/v1/systemone"});
+    const job=await send("export/analysis-jobs","POST",{batchId:batch,targetBrand:"品牌",aliases:[]});
+    assert.equal(job.statusCode,202,job.body);
+    await until(()=>input!==undefined);
+    assert.deepEqual(input?.publicationLinks,["https://www.example.org/story"]);
+    assert.equal((await send(`publication-links/${id}`,"DELETE")).statusCode,200);
+    assert.deepEqual((await send("publication-links")).json(),[]);
+  } finally {
+    await app.close();
+    await queue.stop();
+    data.close();
+    await rm(folder,{recursive:true,force:true});
   }
 });

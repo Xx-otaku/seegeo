@@ -1,7 +1,8 @@
 import { before, after, test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Browser, type Page } from "playwright";
-import { extractSources, isComplete, readArchivedDoubaoSources } from "../server/collector.js";
+import { collect, extractSources, isComplete, readArchivedDoubaoSources } from "../server/collector.js";
+import { networkEndpoint, observeEnvironment } from "../server/environment.js";
 import type { Task } from "../server/types.js";
 let browser: Browser, page: Page;
 before(async () => {
@@ -70,6 +71,15 @@ test("stable answer text alone is not a completion signal", async () => {
   assert.equal(await isComplete(page, "deepseek"), true);
 });
 
+test("Doubao recognizes finished text without a copy toolbar and rejects active streaming", async () => {
+  await page.setContent('<div data-testid="receive_message"><div data-testid="message_text_content" data-streaming="false">正文</div></div>');
+  assert.equal(await isComplete(page,"doubao"),true);
+  await page.getByTestId("message_text_content").evaluate(el=>el.setAttribute("data-streaming","true"));
+  assert.equal(await isComplete(page,"doubao"),false);
+  await page.getByTestId("message_text_content").evaluate(el=>el.setAttribute("data-streaming","false"));
+  await page.evaluate(()=>document.body.insertAdjacentHTML("beforeend",'<button data-testid="chat_input_local_break_button">停止</button>'));
+  assert.equal(await isComplete(page,"doubao"),false);
+});
 test("question ownership ignores only rendering whitespace, never missing or changed words", async () => {
   const { normalizeQuestion } = await import("../server/collector.js");
   assert.equal(
@@ -107,10 +117,16 @@ test("Doubao preserves a citation URL when opening it starts a PDF download", as
   await page.context().route('https://link.wtturl.cn/**', route => route.fulfill({ status: 200, headers: { 'content-type': 'application/pdf', 'content-disposition': 'attachment; filename="guide.pdf"' }, body: 'fixture' }));
   try {
     await page.setContent(`<div data-testid="receive_message"><div>搜索 1 个关键词，参考 1 篇资料</div><a data-thinking-box-tool-call href="https://example.com/a">1.参考资料</a><div data-testid="message_text_content">正文 <span class="container-sWvQla">政府资料</span></div></div><div class="semi-popover-wrapper-show" role="tooltip"><div class="footer-website-a">政府网站</div><div class="title-a" onclick="window.open('${redirect}', '_blank')">资料手册</div></div>`);
-    const result = await extractSources(page, 'doubao', page.locator('[data-testid="message_text_content"]'));
-    assert.equal(result.status, 'extracted');
-    assert.equal(result.sources.find(s => s.kind === 'citation')?.url, 'https://gov.example/guide.pdf');
-    assert.equal(result.evidence?.citations, 'present');
+    let newPages = 0;
+    const onPage = () => { newPages++; };
+    page.context().on("page",onPage);
+    try {
+      const result = await extractSources(page, 'doubao', page.locator('[data-testid="message_text_content"]'));
+      assert.equal(result.status, 'extracted');
+      assert.equal(newPages,0);
+      assert.equal(result.sources.find(s => s.kind === 'citation')?.url, 'https://gov.example/guide.pdf');
+      assert.equal(result.evidence?.citations, 'present');
+    } finally { page.context().off("page",onPage); }
   } finally { await page.context().unroute('https://link.wtturl.cn/**'); }
 });
 
@@ -270,4 +286,70 @@ test("Doubao opens a timer and reading section, then retains links under each ke
     ["https://one.example/a",["第一组"]],["https://two.example/b",["第二组"]],
   ]);
   assert.equal(got.sources.find(s=>s.kind==="citation")?.marker,"1");
+});
+
+test("Doubao stops on the logged-out redirect before composing a question", async () => {
+  const tab = await browser.newPage();
+  try {
+    await tab.route("https://www.doubao.com/chat/**", async route => {
+      const url = new URL(route.request().url());
+      if (!url.search) return route.fulfill({status:302,headers:{location:"/chat/?from_logout=1"}});
+      return route.fulfill({body:'<textarea data-testid="chat_input_input"></textarea>'});
+    });
+    const phases: string[] = [];
+    await assert.rejects(collect(tab,"doubao","待采问题",phase=>phases.push(phase),new AbortController().signal),
+      {kind:"login",submitted:false});
+    assert.deepEqual(phases,["opening"]);
+  } finally { await tab.close(); }
+});
+
+test("IP observation uses the same context and closes its temporary page", async () => {
+  const context = page.context();
+  await context.route(networkEndpoint, route => route.fulfill({json:{ip:"203.0.113.5",country_name:"Test"}}));
+  try {
+    const environment = await observeEnvironment(page,new AbortController().signal,true);
+    assert.equal(environment.network.status,"recorded");
+    assert.equal(environment.network.ip,"203.0.113.5");
+    assert.deepEqual(context.pages(),[page]);
+  } finally { await context.unroute(networkEndpoint); }
+});
+
+test("two Doubao questions reuse the work page with network and sources enabled", async () => {
+  const work = await browser.newPage();
+  const fixture = `<button data-testid="create_conversation_button">新对话</button>
+    <button data-testid="chat_input_action_model">快速</button>
+    <textarea data-testid="chat_input_input"></textarea><div id="turn"></div>
+    <template id="response">
+      <div data-message-role="user"><div id="question" data-testid="message_text_content"></div></div>
+      <div data-testid="receive_message"><div>搜索 1 个关键词，参考 1 篇资料</div>
+        <button id="source" data-thinking-box-tool-call>1. 资料</button>
+        <div data-testid="message_text_content" data-streaming="false">隔离测试回答</div>
+      </div>
+    </template>
+    <script>
+      document.querySelector("textarea").addEventListener("keydown", event => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        document.querySelector("#turn").replaceChildren(document.querySelector("#response").content.cloneNode(true));
+        document.querySelector("#question").textContent = event.target.value;
+        document.querySelector("#source").onclick = () => window.open("https://example.org/source", "_blank");
+      });
+    </script>`;
+  try {
+    const context = work.context();
+    await context.route("https://www.doubao.com/chat/**", route => route.fulfill({contentType:"text/html; charset=utf-8",body:fixture}));
+    await context.route(networkEndpoint, route => route.fulfill({json:{ip:"203.0.113.7"}}));
+    for (const question of ["第一条隔离测试问题","第二条隔离测试问题"]) {
+      const signal = new AbortController().signal;
+      let networkStatus: string | undefined;
+      const result = await collect(work,"doubao",question,()=>{},signal,{
+        allowAutoSearch:true,timeoutMs:30000,
+        beforeSubmit:async()=>{ networkStatus = (await observeEnvironment(work,signal,true)).network.status; },
+      });
+      assert.equal(result.answer,"隔离测试回答");
+      assert.equal(result.sources[0]?.url,"https://example.org/source");
+      assert.equal(networkStatus,"recorded");
+      assert.deepEqual(context.pages(),[work]);
+    }
+  } finally { await work.close(); }
 });

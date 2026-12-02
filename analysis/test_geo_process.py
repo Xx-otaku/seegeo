@@ -35,20 +35,44 @@ class ExportTest(unittest.TestCase):
                 self.assertEqual(analyze.call_count, 1)
             self.assertEqual(events, [("analyzing", 0), ("analyzing", 2), ("analyzing", 2)])
             _, pending = geo.populate_questions(book, book.active, groups, answers, "甲品牌", True)
-            self.assertEqual(pending, 4)
-            overview, detail, index = book.worksheets
-            self.assertEqual(overview["F7"].value, "=$C$2")
+            self.assertEqual(pending, 0)
+            overview, detail, _, _, index = book.worksheets
+            self.assertEqual(overview["H7"].value, "=$C$2")
             self.assertEqual(index.title, "汇总索引")
             self.assertEqual(index.sheet_state, "hidden")
             self.assertNotIn("待复核明细", [row[0] for row in overview.values])
-            detail_header = next(row[0].row for row in detail.iter_rows() if row[0].value == "本题第几次")
-            rival = detail_header + 1
-            self.assertEqual(detail[f"C{rival}"].value, geo.PENDING)
-            self.assertEqual(detail[f"F{rival}"].value, result[-1]["顺序"])
-            self.assertEqual(detail[f"I{rival}"].value, 7)
-            self.assertEqual(detail[f"J{rival}"].value, 81)
+            self.assertFalse(any(row[0] == "本题第几次" for row in detail.values))
+            self.assertEqual([detail[f"{col}8"].value for col in "EGI"], [0,2,0])
+            self.assertEqual(len(detail.data_validations.dataValidation),3)
             self.assertIn(detail.title, index["A2"].value)
             self.assertEqual(geo.RED.bgColor.rgb, "FFFFC7CE")
+
+    def test_douyin_share_and_note_match_by_exact_work_id_without_double_counting(self):
+        work = "1234567890123456789"
+        note = f"https://www.douyin.com/note/{work}"
+        share = f"https://www.iesdouyin.com/share/video/{work}/?source=share"
+        other = f"https://example.org/video/{work}"
+        self.assertEqual(geo.douyin_work_id(note), work)
+        self.assertEqual(geo.douyin_work_id(share), work)
+        self.assertIsNone(geo.douyin_work_id(other))
+        self.assertIsNone(geo.douyin_work_id(f"https://douyin.com.example.org/note/{work}"))
+        self.assertIsNone(geo.douyin_work_id(f"https://www.douyin.com/note/{work}/other"))
+        self.assertIsNone(geo.douyin_work_id("https://v.douyin.com/example/"))
+
+        workbook = Workbook()
+        index = geo.write_publication_sources(workbook, [note])
+        extractor = geo.TLDExtract(cache_dir=None, suffix_list_urls=())
+        def search(*urls):
+            return [("\n".join(urls),), (None,), (None,)]
+        counts, hits = geo.write_search_index(index, [search(share, note, other), search(note)], extractor, {})
+        self.assertEqual(sum(counts.values()), 4)
+        self.assertEqual(hits, "SUM('信源索引'!B2:B5)")
+        self.assertIn(f'"https://douyin.com/note/{work}"', index["B2"].value)
+        self.assertIn(f'"https://iesdouyin.com/share/video/{work}"', index["B2"].value)
+        self.assertLess(len(index["B2"].value), 8192)
+        self.assertEqual(index["B3"].value, 0)
+        self.assertIn("EXACT(A4", index["B4"].value)
+        self.assertEqual(index["B5"].value, "=B2")
 
     def test_ranked_catalog_and_question_order(self):
         names = ["测试品牌", "首选", "第二", *[f"竞对{i:02}" for i in range(12)]]
@@ -81,13 +105,17 @@ class ExportTest(unittest.TestCase):
         book = Workbook()
         book.active.append(geo.SOURCE_HEADERS)
         geo.populate_questions(book, book.active, geo.group_rows(rows), dict(zip("abcde", results)), "测试品牌")
-        self.assertEqual(book.sheetnames, ["总览", "01 核心", "02 非核心", "03 混合", "04 未分类", "汇总索引"])
+        self.assertEqual(book.sheetnames, ["总览", "01 核心", "02 非核心", "03 混合", "04 未分类", "已投放信源", "信源索引", "汇总索引"])
         self.assertEqual([book["03 混合"][f"B{row}"].value for row in (2,3)], ["非核心问题","核心问题"])
         self.assertEqual(book["总览"]["A16"].value, ranked[-1][1])
         self.assertIsNone(book["总览"]["A17"].value)
         overview = book["总览"]
+        self.assertEqual(overview["H1"].value, "投放信源引用占比")
+        self.assertIsNone(overview["I1"].value)
+        self.assertIn("汇总索引", overview["H2"].value)
         header = next(row[0].row for row in overview.iter_rows() if row[0].value == "子表编号")
-        for number, sheet in enumerate(book.worksheets[1:-1],1):
+        self.assertEqual(overview.cell(header, 11).value, "前十搜索信源占比")
+        for number, sheet in enumerate(book.worksheets[1:5],1):
             row = header + number
             caption = overview[f"A{row}"]
             self.assertEqual(caption.value, f"{number:02d}")
@@ -105,10 +133,11 @@ class ExportTest(unittest.TestCase):
             self.assertEqual([row[1] for row in sources],
                              [f"{prefix}11.com",*[f"{prefix}{i:02}.com" for i in range(9)]])
             self.assertTrue(all(row[3] == 13 for row in sources))
-        for leaf in book.worksheets[1:-1]:
-            table = next(row[0].row for row in leaf.iter_rows() if row[0].value == "本题第几次")
-            self.assertEqual({leaf.cell(row,2).value for row in range(table+1,leaf.max_row+1)},
-                             {label for _, label in ranked[1:]})
+        for leaf in book.worksheets[1:5]:
+            table = next(row[0].row for row in leaf.iter_rows() if row[0].value == "品牌及竞对汇总") + 1
+            self.assertEqual([leaf.cell(row,1).value for row in range(table+1,leaf.max_row+1)],
+                             [label for _, label in ranked])
+            self.assertFalse(any(row[0] == "本题第几次" for row in leaf.values))
 
     def test_json_matches_excel_and_preserves_full_text_for_analysis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -189,6 +218,11 @@ class ExportTest(unittest.TestCase):
                     pending = load_workbook(handle)
                     self.assertEqual(pending.worksheets[1]["L2"].value,"待复核")
                     pending.close()
+                rules_book = load_workbook(timeout_output)
+                rules = rules_book.worksheets[1].conditional_formatting
+                self.assertEqual(rules["L2"][0].formula, ['L2="待复核"'])
+                self.assertEqual(rules["L2"][0].dxf.fill.bgColor.rgb, "FFFFC7CE")
+                rules_book.close()
 
                 record["answer"] = "鉴权测试" + body
                 def unauthorized(request, timeout):

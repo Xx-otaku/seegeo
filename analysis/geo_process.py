@@ -25,6 +25,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter, quote_sheetname
+from openpyxl.workbook.properties import CalcProperties
 from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.datavalidation import DataValidation
 from tldextract import TLDExtract
@@ -34,7 +35,7 @@ SOURCE_HEADERS = ("数据类型", "问题集属性", "开始时间", "结束时�
                   "问题", "正文", "搜索 URL", "正文引用 URL", "会话链接")
 ANSWER_HEADERS = SOURCE_HEADERS[5:]
 WIDTHS = (12, 15.1, 20.4, 20.4, 11.1, 28.2, 57.3, 66.7, 64.4, 50.6,
-          16.1, 16, 17.2, 16, 23.7, 23.6, 10.9, 10.9, 14.8, 25.6, 25.6)
+          16.1, 16, 17.2, 16, 23.7, 23.6, 10.9, 10.9, 14.8, 24, 25.6, 25.6)
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-flash"
 DECISION_MODEL = "decision-model"
@@ -288,9 +289,8 @@ def analyze(body, target, aliases, keys, second_pass=False):
             picks.get("empty_list") not in {"yes", "unclear"}, aliases_found, diagnostics)
 
 
-def domain_counts(value, extractor):
-    counts = Counter()
-    for url in {line.strip() for line in str(value or "").splitlines() if line.strip()}:
+def source_links(value, extractor):
+    for url in dict.fromkeys(line.strip() for line in str(value or "").splitlines() if line.strip()):
         try:
             parsed = urlsplit(url)
             host = parsed.hostname
@@ -301,8 +301,15 @@ def domain_counts(value, extractor):
         except (ValueError, UnicodeError):
             continue
         if domain:
-            counts[domain] += 1
-    return counts
+            yield url, domain
+
+
+def domain_counts(value, extractor):
+    return Counter(domain for _, domain in source_links(value, extractor))
+
+
+def top_domains(counts):
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:10]
 
 
 def proportions(counter, name):
@@ -354,11 +361,16 @@ class SourceRow(list):
         self.current_question_set_type = metadata.get("currentQuestionSetType")
 
 
-def load_seegeo_json(source):
+def load_seegeo_json(source, publication_links=None):
     with source.open(encoding="utf-8") as handle:
         payload = json.load(handle)
     if not isinstance(payload, dict) or payload.get("schemaVersion") != 5 or not isinstance(payload.get("records"), list):
         raise ValueError("SeeGeo 分析输入版本不受支持。")
+    links = payload.get("publicationLinks", [])
+    if not isinstance(links, list) or not all(isinstance(link, str) for link in links):
+        raise ValueError("已投放信源输入格式不受支持。")
+    if publication_links is not None:
+        publication_links.extend(links)
     fields = ("dataType", "questionSetType", "startedAt", "finishedAt", "platform",
               "question", "answer", "searchUrls", "citationUrls", "conversationUrl")
     rows = []
@@ -436,9 +448,9 @@ def populate(sheet, groups, analyses, target, split_source=False):
     extractor = TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=False)
     original_columns = len(input_headers(sheet))
     widths = WIDTHS[10 - original_columns:]
-    final_column = original_columns + 11
+    final_column = original_columns + 12
     headers = ("测试记录", f"是否推荐{target}", "是否进推荐 TOP3", f"是否提及{target}",
-               "提及品牌", "判断依据", "推荐率", "提及率", "推荐 TOP3 率", "搜索信源占比", "引用信源占比")
+               "提及品牌", "判断依据", "推荐率", "提及率", "推荐 TOP3 率", "投放信源引用占比", "搜索信源占比", "引用信源占比")
     if sheet.max_row > 1:
         sheet.delete_rows(2, sheet.max_row - 1)
     for index, header in enumerate(headers, original_columns + 1):
@@ -470,11 +482,11 @@ def populate(sheet, groups, analyses, target, split_source=False):
             for cells in rows:
                 search.update(domain_counts(cells[-3][0], extractor))
                 citations.update(domain_counts(cells[-2][0], extractor))
-        summary = [None, None, None, proportions(search, "搜索"), proportions(citations, "引用")]
+        summary = [None, None, None, None, proportions(search, "搜索"), proportions(citations, "引用")]
         for run, (cells, result) in enumerate(zip(rows, results), 1):
             names, recommend, top3, mention, reason = result[:5]
             extra = [f"第 {cells.run_number or run} 次", recommend, top3, mention, "\n".join(names) or None, reason,
-                     *(summary if grouped and run == 1 else [None] * 5)]
+                     *(summary if grouped and run == 1 else [None] * 6)]
             for col, (value, data_type, hyperlink, comment) in enumerate(cells, 1):
                 cell = sheet.cell(row_id, col)
                 if split_source and isinstance(value, str):
@@ -515,7 +527,7 @@ def populate(sheet, groups, analyses, target, split_source=False):
                                            horizontal="center" if offset in (2, 3, 4, 7, 8, 9) else None)
                 if run == len(rows):
                     cell.border = end_border
-                if offset in (7, 8, 9):
+                if offset in (7, 8, 9, 10):
                     cell.number_format = "0.0%"
                 if offset <= 6 or len(rows) == 1:
                     max_lines = max(max_lines, lines(cell.value, widths[col - 1]))
@@ -555,8 +567,8 @@ def brand_catalog(results, target):
     return root, list(canonical.items())
 
 
-def rank_competitors(brands, root, results):
-    top3, recommended, mentioned = Counter(), Counter(), Counter()
+def competitor_hits(results, root):
+    recommended, mentioned, top3 = Counter(), Counter(), Counter()
     for names, _, _, _, _, order, incomplete, usable, _, _ in results:
         if not usable:
             continue
@@ -565,6 +577,11 @@ def rank_competitors(brands, root, results):
         recommended.update(sequence)
         if not incomplete:
             top3.update(sequence[:3])
+    return recommended, mentioned, top3
+
+
+def rank_competitors(brands, root, results):
+    recommended, mentioned, top3 = competitor_hits(results, root)
     rivals = sorted(brands[1:], key=lambda brand: (
         -top3[brand[0]], -recommended[brand[0]], -mentioned[brand[0]], term(brand[1]), brand[1]))
     return [brands[0], *rivals[:10]]
@@ -603,28 +620,19 @@ def text_cell(sheet, row, column, value):
     return cell
 
 
-def rival_flags(key, mentioned, order, incomplete, usable, diagnostics):
-    if not usable:
-        reason = diagnostics["品牌名单"]
-        return (PENDING,) * 3, (reason,) * 3
-    found = key in order
-    reason = diagnostics.get("顺序", "")
-    return (int(found) if found or not incomplete else PENDING, int(key in mentioned),
-            PENDING if incomplete else int(key in order[:3])), (
-            "" if found else reason, "", reason)
-
-
-def metric_rows(sheet, first, brands, hit_formula, denominator):
-    for column, label in enumerate(RIVAL_HEADERS, 1):
+def metric_rows(sheet, first, brands, hit_formula, denominator, compact=False):
+    headers = RIVAL_COMPACT_HEADERS if compact else RIVAL_HEADERS
+    for column, label in enumerate(headers, 1):
         sheet.cell(first, column, label)
-    report_row(sheet, first, len(RIVAL_HEADERS), header=True)
+    report_row(sheet, first, len(headers), header=True)
     for index, (_, name) in enumerate(brands):
         row = first + index + 1
         text_cell(sheet, row, 1, name)
-        report_row(sheet, row, len(RIVAL_HEADERS))
-        for metric, (rate, hits, total) in enumerate(zip("BCD", "EGI", "FHJ")):
-            sheet[f"{hits}{row}"] = hit_formula(index, metric)
+        report_row(sheet, row, len(headers))
+        for total in ("H" if compact else "FHJ"):
             sheet[f"{total}{row}"] = "=" + denominator
+        for metric, (rate, hits, total) in enumerate(zip("BCD", "EFG" if compact else "EGI", "HHH" if compact else "FHJ")):
+            sheet[f"{hits}{row}"] = hit_formula(index, metric)
             sheet[f"{rate}{row}"] = f'=IF({total}{row}=0,"",{hits}{row}/{total}{row})'
             sheet[f"{rate}{row}"].number_format = "0.0%"
 
@@ -660,48 +668,22 @@ def write_decisions(sheet, rows, results, brands, root, original_columns):
         FormulaRule(formula=[f"${get_column_letter(original_columns + 4)}2=1"],
                     fill=PatternFill("solid", fgColor="FFDFEBF4")))
 
-    view = []
     for position, result in enumerate(results, 1):
-        names, recommend, top3, mention, _, order, incomplete, usable, _, diagnostics = result
+        _, recommend, top3, mention, _, _, _, _, _, diagnostics = result
         write_reasons(position + 1, range(reason_start, reason_start + 3),
                        (recommend, mention, top3), tuple(diagnostics.get(metric, "") for metric in METRICS))
-        view.append(({root(term(name)) for name in names}, list(dict.fromkeys(root(term(name)) for name in order)),
-                     incomplete, usable, diagnostics))
 
     summary_title = count + 3
     sheet.cell(summary_title, 1, "品牌及竞对汇总")
     add_link(sheet.cell(summary_title, 2, "返回总览"), "总览")
     summary_header = summary_title + 1
-    rival_header = summary_header + len(brands) + 3
-    rival_end = rival_header + (len(brands) - 1) * count
-    if rival_end > 1048576:
-        raise ValueError("复核明细超过 Excel 行数上限，请缩小导出范围。")
-    if len(brands) > 1:
-        sheet.cell(rival_header - 1, 1, "竞对逐条复核（填 1 或 0）")
-        headers = ("本题第几次", "品牌／商家", "推荐", "提及", "推荐 TOP3",
-                   "推荐待复核原因", "提及待复核原因", "TOP3 待复核原因", "任务编号", "回答编号", "原文")
-        for col, header in enumerate(headers, 1):
-            sheet.cell(rival_header, col, header)
-        report_row(sheet, rival_header, len(headers), header=True)
-        decision_range(sheet, f"C{rival_header+1}:E{rival_end}")
-        for index, (key, name) in enumerate(brands[1:]):
-            for position, (source, inputs) in enumerate(zip(rows, view), 1):
-                row = rival_header + index * count + position
-                values, reasons = rival_flags(key, *inputs)
-                sheet.cell(row, 1, source.run_number or position)
-                text_cell(sheet, row, 2, name)
-                for col, value in enumerate(values, 3):
-                    sheet.cell(row, col, value)
-                sheet.cell(row, 9, source.batch_id)
-                sheet.cell(row, 10, source.answer_id)
-                location = cell_ref(sheet, position + 1, 1).replace('"', '""')
-                sheet.cell(row, 11, f'=HYPERLINK("#{location}","查看正文")')
-                write_reasons(row, (6, 7, 8), values, reasons)
+    hits = competitor_hits(results, root)
 
     def hit(index, metric):
-        col = get_column_letter(target_cols[metric] if index == 0 else 3 + metric)
-        first = 2 if index == 0 else rival_header + (index - 1) * count + 1
-        return f"=COUNTIF({col}{first}:{col}{first + count - 1},1)"
+        if index > 0:
+            return hits[metric][brands[index][0]]
+        col = get_column_letter(target_cols[metric])
+        return f"=COUNTIF({col}2:{col}{count + 1},1)"
 
     answered = get_column_letter(original_columns + 1)
     sheet.cell(summary_title, 3, f"=COUNTA({answered}2:{answered}{count+1})")
@@ -732,8 +714,13 @@ RIVAL_HEADERS = ("品牌／商家", "推荐率", "提及率", "推荐 TOP3 率",
                  "提及次数", "回答次数", "TOP3 次数", "回答次数")
 
 
+RIVAL_COMPACT_HEADERS = tuple(label for index, label in enumerate(RIVAL_HEADERS) if index not in (5, 7))
+PUBLICATION_RATE_HEADER = "投放信源引用占比"
+SOURCE_RATE_HEADERS = ("前十搜索信源占比", PUBLICATION_RATE_HEADER)
+
+
 QUESTION_HEADERS = ("子表编号", "完整问题", "分类", "回答次数", "提及次数", "提及率",
-                    "推荐次数", "推荐率", "TOP3 次数", "TOP3 率")
+                    "推荐次数", "推荐率", "TOP3 次数", "TOP3 率") + SOURCE_RATE_HEADERS
 
 
 def write_question_summary(overview, row, number, question, classification, detail, summary, denominator):
@@ -751,13 +738,88 @@ def write_question_summary(overview, row, number, question, classification, deta
     overview.row_dimensions[row].height = min(409, max(25, text_height))
 
 
-def populate_questions(workbook, source, groups, analyses, target, split_source=False):
+
+def write_publication_sources(workbook, links):
+    sheet = workbook.create_sheet("已投放信源")
+    sheet.append(("已投放链接",))
+    sheet.column_dimensions["A"].width = 100
+    sheet.freeze_panes = "A2"
+    report_row(sheet, 1, 1, header=True)
+    for row, url in enumerate(dict.fromkeys(link.strip() for link in links if link.strip()), 2):
+        report_row(sheet, row, 1)
+        text_cell(sheet, row, 1, url)
+
+    index = workbook.create_sheet("信源索引")
+    index.sheet_state = "hidden"
+    index.append(("搜索 URL", "投放命中"))
+    column = "'已投放信源'!$A$2:$A$1048576"
+    index["D1"] = f'=IFERROR(LOOKUP(2,1/({column}<>""),ROW({column})),2)'
+    return index
+
+
+DOUYIN_HOSTS = ("douyin.com", "iesdouyin.com")
+DOUYIN_PATHS = ("note", "video", "share/video")
+DOUYIN_PATH = re.compile(r"/(?:" + "|".join(DOUYIN_PATHS) + r")/([0-9]{1,20})/?")
+PUBLICATION_LINKS = "'已投放信源'!$A$2:INDEX('已投放信源'!$A:$A,$D$1)"
+
+
+def douyin_work_id(url):
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ("http", "https") or
+            parsed.netloc.lower().removeprefix("www.") not in DOUYIN_HOSTS):
+        return None
+    match = DOUYIN_PATH.fullmatch(parsed.path)
+    return match[1] if match else None
+
+
+def publication_match_formula(row, work_id):
+    links = f"TRIM({PUBLICATION_LINKS})"
+    if work_id is None:
+        return f'=--(SUMPRODUCT(--EXACT(A{row},{links}))>0)'
+    # Compare full recognized URLs as text so a long work ID retains every digit.
+    address = f'LEFT({links},FIND("?",SUBSTITUTE({links},"#","?")&"?")-1)'
+    canonical = f'SUBSTITUTE(SUBSTITUTE({address},"http://","https://",1),"https://www.","https://",1)'
+    candidates = (f"https://{host}/{path}/{work_id}{suffix}" for host in DOUYIN_HOSTS
+                  for path in DOUYIN_PATHS for suffix in ("", "/"))
+    matches = "+".join(f'EXACT({canonical},"{candidate}")' for candidate in candidates)
+    return f'=--(SUMPRODUCT(--(({matches})>0))>0)'
+
+
+def write_search_index(index, rows, extractor, first_matches):
+    first = index.max_row + 1
+    counts = Counter()
+    for answer in rows:
+        seen_works = set()
+        for url, domain in source_links(answer[-3][0], extractor):
+            row = index.max_row + 1
+            if row > 1048576:
+                raise ValueError("信源索引超过 Excel 行数上限，请缩小导出范围。")
+            counts[domain] += 1
+            text_cell(index, row, 1, url)
+            work_id = douyin_work_id(url)
+            if work_id and work_id in seen_works:
+                index.cell(row, 2, 0)
+                continue
+            if work_id:
+                seen_works.add(work_id)
+            match_row = first_matches.setdefault((work_id, None if work_id else url), row)
+            index.cell(row, 2, publication_match_formula(row, work_id) if match_row == row else f"=B{match_row}")
+    last = index.max_row
+    hits = f"SUM('信源索引'!B{first}:B{last})" if last >= first else "0"
+    return counts, hits
+
+
+def ratio(cell, numerator, denominator):
+    cell.value = f'=IF({denominator}=0,"",{numerator}/{denominator})'
+    cell.number_format = "0.0%"
+
+def populate_questions(workbook, source, groups, analyses, target, split_source=False, publication_links=()):
     headers = input_headers(source)
     for old_sheet in list(workbook.worksheets):
         workbook.remove(old_sheet)
     overview = workbook.create_sheet("总览")
-    overview.append(("统计范围", "问题数", "回答数", "目标品牌", "推荐率", "提及率", "推荐 TOP3 率"))
-    for col, width in enumerate((40, 48, 15, 19, 14, 15, 17, 15, 13, 15), 1):
+    overview.append(("统计范围", "问题数", "回答数", "目标品牌", "推荐率", "提及率", "推荐 TOP3 率", PUBLICATION_RATE_HEADER))
+    for col, width in enumerate((40, 48, 15, 19, 14, 15, 17, 24, 24, 15, 24, 24), 1):
         overview.column_dimensions[get_column_letter(col)].width = width
     overview.freeze_panes = "A2"
     overview.sheet_view.showGridLines = False
@@ -783,6 +845,7 @@ def populate_questions(workbook, source, groups, analyses, target, split_source=
         overview[f"{col}2"] = f"={rate}{target_row}"
         overview[f"{col}2"].number_format = "0.0%"
 
+    sources = write_publication_sources(workbook, publication_links)
     index = workbook.create_sheet("汇总索引")
     index.sheet_state = "hidden"
     summary_width = max(1, len(questions))
@@ -794,7 +857,7 @@ def populate_questions(workbook, source, groups, analyses, target, split_source=
         first = brand * summary_width + 1
         return f"=SUM('汇总索引'!{col}{first}:{col}{first+summary_width-1})"
 
-    metric_rows(overview, 5, brands, overview_hit, "$C$2")
+    metric_rows(overview, 5, brands, overview_hit, "$C$2", compact=True)
     if questions:
         overview["C2"] = f"=SUM('汇总索引'!D1:D{len(questions)})"
 
@@ -804,12 +867,15 @@ def populate_questions(workbook, source, groups, analyses, target, split_source=
     report_row(overview, question_header, len(QUESTION_HEADERS), header=True)
 
     pending_count = 0
+    extractor = TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=False)
+    search_totals = Counter()
+    first_matches = {}
     for number, group in enumerate(questions, 1):
         grouped, rows = group
         question = str(rows[0][-5][0]).strip() if grouped else "未填写问题"
         short_name = re.sub(r"[\\/*?:\[\]：？／＊［］＼\x00-\x1f]", " ", question).strip(" '")
         title = (f"{number:02d} " + (short_name or "问题"))[:31].rstrip(" '")
-        detail = workbook.create_sheet(title, index=len(workbook.worksheets)-1)
+        detail = workbook.create_sheet(title, index=number)
         detail.append(headers)
         populate(detail, [(grouped, rows)], analyses, target, split_source)
 
@@ -820,23 +886,34 @@ def populate_questions(workbook, source, groups, analyses, target, split_source=
         write_question_summary(overview, question_header + number, number, question,
                                classification, detail, summary, denominator)
         index.cell(number, 4, "=" + cell_ref(detail, denominator, 3))
+        counts, hits = write_search_index(sources, rows, extractor, first_matches)
+        search_totals.update(counts)
+        total = sum(counts.values())
+        index.cell(number, 5, "=" + hits)
+        index.cell(number, 6, total)
+        question_row = question_header + number
+        ratio(overview.cell(question_row, 11), sum(n for _, n in top_domains(counts)), total)
+        ratio(detail.cell(2, len(headers) + 10), hits, total)
+        ratio(overview.cell(question_row, 12), f"'汇总索引'!E{number}", f"'汇总索引'!F{number}")
         for brand_number in range(len(brands)):
             index_row = brand_number * summary_width + number
             for metric, hit in enumerate((5, 7, 9), 1):
                 index.cell(index_row, metric, "=" + cell_ref(detail, summary + brand_number + 1, hit))
         expected[detail.title] = (detail.max_row, detail.max_column)
 
+    last_question = max(1, len(questions))
+    denominator = f"SUM('汇总索引'!F1:F{last_question})"
+    ratio(overview["H2"], f"SUM('汇总索引'!E1:E{last_question})", denominator)
     overview.cell(overview.max_row + 2, 1, "全部问题 · 信源占比")
     overview.append(("信源类型", "主域名", "URL 次数", "有效 URL 总数", "信源占比"))
     report_row(overview, overview.max_row, 5, header=True)
     extractor = TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=False)
-    for offset, label in ((-3, "搜索"), (-2, "正文引用")):
-        counts = Counter()
-        for row in all_rows:
-            counts.update(domain_counts(row[offset][0], extractor))
+    citations = Counter()
+    for row in all_rows:
+        citations.update(domain_counts(row[-2][0], extractor))
+    for label, counts in (("搜索", search_totals), ("正文引用", citations)):
         total = sum(counts.values())
-        top_domains = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:10]
-        for domain, count in top_domains or [(None, 0)]:
+        for domain, count in top_domains(counts) or [(None, 0)]:
             overview.append((label, domain or "无有效 URL", count, total))
             row = overview.max_row
             report_row(overview, row, 5)
@@ -850,13 +927,18 @@ def populate_questions(workbook, source, groups, analyses, target, split_source=
         "推荐 TOP3 按明确排名或首次被推荐的顺序判定。一个主体在同一回答的每项指标最多计一次。",
         "搜索和正文引用各显示次数最多的 10 个主域名，占比使用对应类型的全部有效 URL 次数。",
         "同一回答内完全相同的 URL 去重，可跨次重复计数。",
+        "投放信源引用占比以全部有效搜索链接为分母。抖音作品链接按作品编号匹配，同一回答内同一作品只计一次。其他链接按完整地址匹配。编辑「已投放信源」A 列可重算。",
     ):
         overview.append((explanation,))
         row = overview.max_row
         overview.merge_cells(start_row=row, start_column=1, end_row=row, end_column=10)
         report_row(overview, row, 10)
 
+    for title in ("已投放信源", "信源索引"):
+        sheet = workbook[title]
+        expected[title] = (sheet.max_row, sheet.max_column)
     expected[overview.title] = (overview.max_row, overview.max_column)
+    workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True)
     workbook.active = overview
     return expected, pending_count
 
@@ -912,8 +994,9 @@ def main(argv=None):
             raise ValueError(f"输入须为 {source_suffix}，输出须为 .xlsx，且目标品牌不能为空。")
         if output.exists() or not output.parent.is_dir():
             raise ValueError("输出文件已存在或输出目录不存在，请指定一个新的输出路径。")
+        publication_links = []
         if args.seegeo_json:
-            workbook, groups = load_seegeo_json(source)
+            workbook, groups = load_seegeo_json(source, publication_links)
         else:
             workbook = load_workbook(source)
             if "回答" not in workbook.sheetnames:
@@ -931,13 +1014,13 @@ def main(argv=None):
         progress("analyzing", 0)
         answers = analyze_all(groups, target, aliases, config, cache_path, progress) if groups else {}
         progress("writing", rows)
-        expected, pending_count = populate_questions(workbook, sheet, groups, answers, target, args.seegeo_json)
+        expected, pending_count = populate_questions(workbook, sheet, groups, answers, target, args.seegeo_json, publication_links)
         save_new(workbook, output, expected)
     except (OSError, ValueError, KeyError, TypeError, BadZipFile, ServiceFailure, sqlite3.Error) as error:
         print(f"处理失败：{error}", file=sys.stderr)
         return 1
     rows = sum(len(rows) for _, rows in groups)
-    print(f"已写入 {len(expected) - 1} 张明细工作表、{rows} 条回答，共 {pending_count} 个待复核指标：{output}")
+    print(f"已写入 {len(expected) - 3} 张明细工作表、{rows} 条回答，共 {pending_count} 个待复核指标：{output}")
     return 0
 
 

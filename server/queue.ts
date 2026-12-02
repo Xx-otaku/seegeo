@@ -135,11 +135,14 @@ export class Queue {
     this.data.run(`UPDATE tasks SET deleted_at=?,status='cancelled',answer=NULL,answer_html=NULL,sources='[]',mode=NULL,
       source_status=NULL,environment=NULL,pending_environment=NULL,recapture_method=NULL,model=NULL,conversation_url=NULL,repair_url=NULL,diagnostic=NULL,error=NULL WHERE id=?`,stamp(),id);
   }
-  repair() {
+  repair(taskIds?: number[]) {
     return this.serialize(() => {
+      const filter = taskIds ? JSON.stringify(taskIds) : null;
       const count = this.data.transaction(() => {
         const ids = this.data.rows<{ id: number; batch_id: number }>(`SELECT id,batch_id FROM tasks
-          WHERE platform='doubao' AND deleted_at IS NULL AND status IN ('partial','failed','skipped') ORDER BY id`);
+          WHERE platform='doubao' AND deleted_at IS NULL AND status IN ('partial','failed','skipped')
+          AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY id`,
+          filter,filter);
         for (const row of ids) {
           this.data.run("UPDATE tasks SET status='pending',automatic_retries=0,repair=1,repair_url=conversation_url,repair_replace=0 WHERE id=?",row.id);
           this.data.run("UPDATE batches SET control_state='queued',queued_at=?,finished_at=NULL WHERE id=? AND control_state IN ('completed','cancelled')",stamp(),row.batch_id);
@@ -150,6 +153,14 @@ export class Queue {
       return count;
     });
   }
+  private async presentVerification() {
+    try {
+      await this.collector.login();
+    } catch {
+      this.data.event("error","无法自动打开豆包验证窗口，请在采集页手动打开");
+    }
+  }
+
   async browserAction(action: "login" | "test", question?: string) {
     if (this.current || this.exclusive) throw new Error("豆包正在采集，请先暂停或等待完成");
     this.exclusive = true;
@@ -163,6 +174,7 @@ export class Queue {
           controller.abort(error);
           await this.collector.interrupt().catch(() => {});
         }
+        if (error instanceof CollectorError && error.kind === "verification") await this.presentVerification();
         throw error;
       }
     } finally {
@@ -240,7 +252,7 @@ export class Queue {
             return result;
           } catch (e) {
             signal.throwIfAborted();
-            if (e instanceof CollectorError && ["login","verification"].includes(e.kind)) throw e;
+            if (e instanceof CollectorError && ["login","verification","timeout","network"].includes(e.kind)) throw e;
           }
         }
         let submittedEnvironment: CaptureEnvironment | undefined;
@@ -269,6 +281,7 @@ export class Queue {
           this.data.run("UPDATE batches SET control_state='waiting' WHERE id=?",task.batch_id);
           this.data.endAttempt(attempt,"waiting",this.data.task(task.id)!,error);
         });
+        if (access === "verification") await this.presentVerification();
         return;
       }
       if (deadline.aborted || error === "采集等待超时") {
@@ -292,7 +305,7 @@ export class Queue {
     this.data.transaction(() => {
       const complete = got && got.sourceStatus !== "failed";
       const retry = (task.automatic_retries ?? 0) < 3;
-      if (got && (complete || !task.answer || (restored && matchesSaved))) {
+      if (got && (complete || !task.answer || task.phase !== "completed" || (restored && matchesSaved))) {
         if (!complete && task.answer) {
           got.sources = [...new Map([...task.sources,...got.sources].map(s => [JSON.stringify([s.kind,s.url,s.url ? "" : s.order]),s])).values()];
         }

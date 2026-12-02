@@ -1,6 +1,6 @@
 {
   "name": "seegeo",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "description": "本机豆包回答与信源采集",
   "type": "module",
@@ -23,6 +23,7 @@
     "exceljs": "^4.4.0",
     "fastify": "^5.6.0",
     "playwright": "^1.56.0",
+    "tldts": "^7.6.4",
     "tsx": "^4.20.6",
     "zod": "^4.1.12"
   },

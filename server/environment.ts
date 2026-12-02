@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { release } from "node:os";
-import type { Page } from "playwright";
+import type { CDPSession, Page } from "playwright";
 import packageInfo from "../package.json" with { type: "json" };
 
 export const networkSetting = "captureNetwork";
@@ -72,12 +73,25 @@ export async function readDoubaoModel(page: Page) {
 async function readNetwork(page: Page, signal: AbortSignal): Promise<Network> {
   const metadata = {provider:networkProvider,checkedAt:new Date().toISOString()};
   let tab: Page | undefined;
+  let session: CDPSession | undefined;
+  let targetId: string | undefined;
   const close = () => { void tab?.close().catch(() => {}); };
   const deadline = AbortSignal.any([signal,AbortSignal.timeout(3500)]);
   deadline.addEventListener("abort",close,{once:true});
   try {
     deadline.throwIfAborted();
-    tab = await page.context().newPage();
+    const context = page.context();
+    session = await context.newCDPSession(page);
+    const {targetInfo} = await session.send("Target.getTargetInfo");
+    deadline.throwIfAborted();
+    const url = `about:blank#seegeo-network-${randomUUID()}`;
+    const opened = context.waitForEvent("page", {
+      predicate: candidate => candidate.url() === url,
+      timeout: 3500,
+    }).catch(() => undefined);
+    ({targetId} = await session.send("Target.createTarget", {url,background:true,browserContextId:targetInfo.browserContextId}));
+    tab = await opened;
+    if (!tab) throw new Error("未打开后台 IP 查询页");
     deadline.throwIfAborted();
     const response = await tab.goto(networkEndpoint,{waitUntil:"domcontentloaded",timeout:3000});
     if (!response?.ok() || response.url() !== networkEndpoint) throw new Error("IP 查询不可用");
@@ -89,7 +103,9 @@ async function readNetwork(page: Page, signal: AbortSignal): Promise<Network> {
     return { ...metadata,status:"unavailable" };
   } finally {
     deadline.removeEventListener("abort",close);
-    await tab?.close().catch(() => {});
+    if (tab) await tab.close().catch(() => {});
+    else if (targetId) await session?.send("Target.closeTarget", {targetId}).catch(() => {});
+    await session?.detach().catch(() => {});
   }
 }
 

@@ -5,7 +5,9 @@ import {tasks} from "./tasks.js";
 import {doubao} from "./doubao.js";
 import {data} from "./data.js";
 
-const pages={libraries,tasks,doubao,data};
+import {publication} from "./publication.js";
+
+const pages={libraries,tasks,doubao,data,publication};
 const routes=[...document.querySelectorAll("nav a")];
 const target=document.querySelector("#content");
 let generation=0;

@@ -1,3 +1,5 @@
+import { getDomain } from "tldts";
+import { publicationLinks } from "./round-service.js";
 import Fastify, { type FastifyReply } from "fastify";
 import serve from "@fastify/static";
 import { randomBytes } from "node:crypto";
@@ -12,6 +14,16 @@ import { networkProvider, networkSetting } from "./environment.js";
 
 const id = z.coerce.number().int().positive();
 const ids = z.array(z.number().int().positive()).min(1);
+function publicationDomain(url: string) {
+  try {
+    const host = new URL(url).hostname.replace(/\.$/, "");
+    return getDomain(host) ?? host;
+  } catch { return "未识别域名"; }
+}
+const publishedUrl = z.object({url: z.string().trim().max(16000).refine(value => {
+  try { return /^https?:\/\//.test(value) && !/\s/.test(value) && !!new URL(value).hostname; }
+  catch { return false; }
+}, "请输入完整的 HTTP 或 HTTPS 链接")});
 const name = z.string().trim().min(1).max(100);
 const questionSetType = z.enum(["核心问题","非核心问题"]).nullable();
 const dataType = z.string().regex(/^(?:基线诊断|验收测试|常规监测W[1-9]\d{0,8}D[1-7])$/u,
@@ -161,7 +173,10 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
       .map(t => ({id:t.id,batchId:t.batch_id,question:t.question_text,library:t.group_name,status:t.status,error:t.error,attempts:t.attempts,runNumber:t.run_number ?? 1}));
     return tasks;
   });
-  app.post("/api/tasks/repair",async () => ({count:await queue.repair()}));
+  app.post("/api/tasks/repair",async req => {
+    const {taskIds} = z.object({taskIds:ids.optional()}).parse(req.body ?? {});
+    return {count:await queue.repair(taskIds)};
+  });
   app.get("/api/missed-slots",() => queue.missed());
   app.post("/api/missed-slots/replay",req => queue.replay(z.object({ids}).parse(req.body).ids));
   app.get("/api/doubao",() => ({status:queue.collector.state,inUse:!!queue.current,
@@ -238,6 +253,29 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     batchId:id.optional(),ids:ids.optional(),targetBrand:z.string().trim().min(1,"请填写目标品牌").max(120),
     aliases:z.array(z.string().trim().min(1).max(120)).max(100),
   });
+  app.get("/api/publication-links", () => publicationLinks(data).map(({id,url}) => ({id,url,domain:publicationDomain(url)})));
+  app.post("/api/publication-links", req => {
+    const {url} = publishedUrl.parse(req.body);
+    if (data.one("SELECT id FROM publication_links WHERE url=?",url)) throw new Error("这个链接已保存");
+    const domain = publicationDomain(url);
+    return data.transaction(() => {
+      data.run("INSERT OR IGNORE INTO publication_channels(name) VALUES(?)",domain);
+      const channel = data.one<{id:number}>("SELECT id FROM publication_channels WHERE name=?",domain)!;
+      return {id:Number(data.run("INSERT INTO publication_links(channel_id,url) VALUES(?,?)",channel.id,url).lastInsertRowid)};
+    });
+  });
+  app.patch("/api/publication-links/:id", req => {
+    const {id} = params.parse(req.params);
+    const {url} = publishedUrl.parse(req.body);
+    if (data.one("SELECT id FROM publication_links WHERE url=? AND id<>?",url,id)) throw new Error("这个链接已保存");
+    if (!data.run("UPDATE publication_links SET url=? WHERE id=?",url,id).changes) throw new Error("投放链接不存在");
+    return {ok:true};
+  });
+  app.delete("/api/publication-links/:id", req => {
+    if (!data.run("DELETE FROM publication_links WHERE id=?",params.parse(req.params).id).changes) throw new Error("投放链接不存在");
+    return {ok:true};
+  });
+
   const jobParams = z.object({jobId:z.uuid()});
   app.get("/api/export/analysis-settings",(_req,reply) => {
     privateResponse(reply);
@@ -251,7 +289,7 @@ export async function appFor(data: Data, libraries: Libraries, queue: Queue, por
     const {batchId,ids:selectedIds,targetBrand,aliases} = analysisInput.parse(req.body);
     if (batchId !== undefined && selectedIds) throw Object.assign(new Error("请选择一种导出范围"),{statusCode:400});
     const records = selectedIds ? selectedExport({ids:selectedIds}) : existingExport({batchId});
-    const job = analysis.start(analysisScope(data,records), {targetBrand,aliases:[...new Set(aliases)]});
+    const job = analysis.start(analysisScope(data,records), {targetBrand,aliases:[...new Set(aliases)]},publicationLinks(data).map(link=>link.url));
     return privateResponse(reply).code(202).send(job);
   });
   app.get("/api/export/analysis-jobs/:jobId",(req,reply) => {

@@ -15,7 +15,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import type { Capture } from "../server/types.js";
 
-test("browser follows all four modules from import to source export", {timeout:30000}, async () => {
+test("browser follows SeeGeo modules from import to source export", {timeout:30000}, async () => {
   const socket=createServer();
   socket.listen(0,"127.0.0.1");
   await once(socket,"listening");
@@ -51,7 +51,12 @@ test("browser follows all four modules from import to source export", {timeout:3
   try {
     const page=await browser.newPage();
     await page.goto(`http://127.0.0.1:${port}`);
-    assert.equal(await page.getByRole("navigation").getByRole("link").count(),4);
+    assert.equal(await page.getByRole("navigation").getByRole("link").count(),5);
+    await page.getByRole("link",{name:"已投放信源"}).click();
+    await page.getByLabel("已投放链接").fill("https://notes.example.org/article");
+    await page.getByRole("button",{name:"添加",exact:true}).click();
+    await page.getByRole("heading",{name:"example.org（1）"}).waitFor();
+    await page.getByRole("link",{name:"问题库"}).click();
     await page.getByRole("button",{name:"新建问题库"}).click();
     await page.getByLabel("名称").fill("A");
     await page.getByRole("button",{name:"保存",exact:true}).click();

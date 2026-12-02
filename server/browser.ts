@@ -7,13 +7,29 @@ export const platformUrls: Record<Platform, string> = {
   deepseek: "https://chat.deepseek.com/",
   yuanbao: "https://yuanbao.tencent.com/chat/",
 };
+type Launch = typeof chromium.launchPersistentContext;
+
 export class BrowserPool {
   private contexts = new Map<Platform, BrowserContext>();
-  async page(platform: Platform): Promise<Page> {
+  private operations: Promise<unknown> = Promise.resolve();
+
+  constructor(private launch: Launch = chromium.launchPersistentContext.bind(chromium)) {}
+
+  private serialize<T>(action: () => Promise<T>): Promise<T> {
+    const current = this.operations.then(action);
+    this.operations = current.catch(() => {});
+    return current;
+  }
+
+  page(platform: Platform): Promise<Page> {
+    return this.serialize(() => this.ensurePage(platform));
+  }
+
+  private async ensurePage(platform: Platform): Promise<Page> {
     prepareDataDir();
     let context = this.contexts.get(platform);
     if (!context) {
-      context = await chromium.launchPersistentContext(
+      context = await this.launch(
         join(dataDir, "profiles", platform),
         {
           channel: "chrome",
@@ -32,23 +48,27 @@ export class BrowserPool {
         },
       );
       this.contexts.set(platform, context);
-      context.on("close", () => this.contexts.delete(platform));
+      context.on("close", () => {
+        if (this.contexts.get(platform) === context) this.contexts.delete(platform);
+      });
     }
-    return context.pages()[0] || (await context.newPage());
+    return context.pages()[0] ?? await context.newPage();
   }
-  async login(platform: Platform) {
-    const page = await this.page(platform);
-    await page.goto(platformUrls[platform], {
-      waitUntil: "domcontentloaded",
-      timeout: 60000,
+
+  login(platform: Platform, url = platformUrls[platform], keepPage = false) {
+    return this.serialize(async () => {
+      const page = await this.ensurePage(platform);
+      if (!keepPage || page.url() === "about:blank") {
+        await page.goto(url, {waitUntil:"domcontentloaded",timeout:60000});
+      }
+      await page.bringToFront();
+      return page;
     });
-    await page.bringToFront();
-    return page;
   }
-  async interrupt(page: Page) {
-    if (page.isClosed()) return;
-    if (page.context().pages().length === 1) await page.context().newPage();
-    await page.close({ runBeforeUnload: false });
+  interrupt(page: Page) {
+    return this.serialize(async () => {
+      if (!page.isClosed()) await page.goto("about:blank", { waitUntil: "commit", timeout: 5000 });
+    });
   }
   async open(platform: Platform, url: string) {
     const home = await this.page(platform);
@@ -57,7 +77,9 @@ export class BrowserPool {
     await tab.bringToFront();
   }
   async close() {
-    await Promise.allSettled([...this.contexts.values()].map((c) => c.close()));
-    this.contexts.clear();
+    await this.serialize(async () => {
+      await Promise.allSettled([...this.contexts.values()].map(context => context.close()));
+      this.contexts.clear();
+    });
   }
 }

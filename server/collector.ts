@@ -43,8 +43,13 @@ async function visible(locator: Locator) {
     .isVisible()
     .catch(() => false);
 }
+export function isDoubaoLoggedOut(url: URL) {
+  return url.origin === new URL(platformUrls.doubao).origin && url.searchParams.get("from_logout") === "1";
+}
+
 export async function checkAccess(page: Page) {
-  if (/sign_in|login|passport/.test(new URL(page.url()).pathname))
+  const url = new URL(page.url());
+  if (/sign_in|login|passport/.test(url.pathname) || isDoubaoLoggedOut(url))
     throw new CollectorError("请先在采集窗口中登录", "login");
   if (
     await visible(
@@ -86,16 +91,8 @@ export async function isComplete(page: Page, p: Platform): Promise<boolean> {
         .getByRole("button", { name: "朗读", exact: true }),
     );
   if (p === "doubao")
-    return (
-      (await currentAnswer(page,p).evaluateAll(nodes =>
-        nodes.length > 0 && nodes.every(node => node.getAttribute("data-streaming") === "false"))) &&
-      (await visible(
-        page
-          .locator('[data-testid="receive_message"]')
-          .last()
-          .locator('[data-testid="message_action_copy"]'),
-      ))
-    );
+    return currentAnswer(page,p).evaluateAll(nodes =>
+      nodes.length > 0 && nodes.every(node => node.getAttribute("data-streaming") === "false"));
   return (
     (await page
       .locator(
@@ -121,20 +118,25 @@ async function toggle(locator: Locator, target: boolean, name: string) {
   if ((await locator.first().getAttribute("aria-pressed")) !== String(target))
     throw new CollectorError(`${name}设置未生效，未提交问题`, "mode");
 }
-async function newConversation(page: Page, p: Platform) {
+async function waitForChatInput(page: Page, p: Platform, signal?: AbortSignal) {
+  const deadline = Date.now() + 30000;
+  const input = page.locator(selectors[p].input);
+  do {
+    signal?.throwIfAborted();
+    await checkAccess(page);
+    if (await visible(input)) return;
+    await page.waitForTimeout(250);
+  } while (Date.now() < deadline);
+  throw new CollectorError("找不到聊天输入框，请检查平台页面", "selector");
+}
+
+async function newConversation(page: Page, p: Platform, signal: AbortSignal) {
   await page.goto(platformUrls[p], {
     waitUntil: "domcontentloaded",
     timeout: 60000,
   });
-  await page
-    .locator(selectors[p].input)
-    .first()
-    .waitFor({ state: "visible", timeout: 30000 })
-    .catch(async () => {
-      await checkAccess(page);
-      throw new CollectorError("找不到聊天输入框，请检查平台页面", "selector");
-    });
-  await checkAccess(page);
+  await waitForChatInput(page, p, signal);
+  signal.throwIfAborted();
   if (p === "doubao")
     await page.locator('[data-testid="create_conversation_button"]').click();
   if (p === "deepseek")
@@ -151,8 +153,9 @@ async function newConversation(page: Page, p: Platform) {
       .first()
       .click();
   }
-  await page.locator(selectors[p].input).first().waitFor({ state: "visible" });
+  await waitForChatInput(page, p, signal);
   await page.waitForTimeout(800);
+  await checkAccess(page);
   if (p === "deepseek" && (await page.locator(".ds-message").count()))
     throw new CollectorError("新对话仍包含旧消息，未提交问题", "selector");
   if (
@@ -252,38 +255,77 @@ const doubaoKeyword = /^[“「\x22]\s*[^“”「」\x22]+\s*[”」\x22]$/u;
 async function clickedDoubaoLink(page: Page, control: Locator) {
   const timeout = 3500;
   const origin = new URL(page.url()).origin;
-  let sameTabUrl = "";
+  let resolveNavigation: (url: string) => void;
+  const navigation = new Promise<string>(resolve => { resolveNavigation = resolve; });
   const preserveConversation = (route: Route) => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame() === page.mainFrame() &&
         new URL(request.url()).origin !== origin) {
-      sameTabUrl = request.url();
+      resolveNavigation(request.url());
       return route.abort();
     }
     return route.fallback();
   };
   await page.route("**/*", preserveConversation);
+  const capture = await page.evaluateHandle(() => {
+    let report!: (url: string) => void;
+    const destination = new Promise<string>(resolve => { report = resolve; });
+    const originalOpen = window.open;
+    const hook = {
+      record(value: string | URL | undefined) {
+        try {
+          const url = new URL(String(value ?? ""), document.baseURI);
+          if (value && /^https?:$/.test(url.protocol)) report(url.href);
+        } catch { /* An unparseable destination remains unresolved. */ }
+      },
+      open(url?: string | URL) {
+        hook.record(url);
+        // Some cards open an empty target before assigning its location.
+        const location = {
+          set href(value: string) { hook.record(value); },
+          assign: hook.record,
+          replace: hook.record,
+        };
+        return {
+          get location() { return location; },
+          set location(value: string | typeof location) {
+            if (typeof value === "string") hook.record(value);
+          },
+          opener: null, closed: false, close() {}, focus() {},
+        } as unknown as Window;
+      },
+      interceptAnchor(event: MouseEvent) {
+        const anchor = event.composedPath().find(node => node instanceof HTMLAnchorElement);
+        if (anchor instanceof HTMLAnchorElement && anchor.target.toLowerCase() === "_blank" && !event.defaultPrevented) {
+          event.preventDefault();
+          hook.record(anchor.href);
+        }
+      },
+    };
+    window.open = hook.open;
+    window.addEventListener("click",hook.interceptAnchor);
+    return { destination, stop() {
+      if (window.open === hook.open) window.open = originalOpen;
+      window.removeEventListener("click",hook.interceptAnchor);
+      report("");
+    } };
+  }).catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const redirect = page.context().waitForEvent("request", {
-      predicate: req => req.isNavigationRequest() && req.url().startsWith("https://link.wtturl.cn/"),
-      timeout,
-    }).then(req => req.url()).catch(() => "");
-    const popupResult = page.waitForEvent("popup", { timeout }).catch(() => null);
-    const clicked = await control.click({ timeout }).then(() => true).catch(() => false);
-    const [redirectUrl, popup] = await Promise.all([redirect, popupResult]);
-    try {
-      if (!clicked) return "";
-      const direct = doubaoDestination(sameTabUrl || redirectUrl);
-      if (direct) return direct;
-      if (!popup || popup.isClosed()) return "";
-      await popup.waitForURL(url => /^https?:$/.test(url.protocol), { timeout, waitUntil: "commit" });
-      return doubaoDestination(popup.url());
-    } catch {
-      return "";
-    } finally {
-      if (popup && !popup.isClosed()) await popup.close().catch(() => {});
-    }
+    if (!capture) return "";
+    await control.click({ timeout });
+    const url = await Promise.race([
+      navigation,
+      capture.evaluate(state => state.destination).catch(() => ""),
+      new Promise<string>(resolve => { timer = setTimeout(() => resolve(""), timeout); }),
+    ]);
+    return doubaoDestination(url);
+  } catch {
+    return "";
   } finally {
+    clearTimeout(timer);
+    await capture?.evaluate(state => state.stop()).catch(() => {});
+    await capture?.dispose().catch(() => {});
     await page.unroute("**/*", preserveConversation).catch(() => {});
   }
 }
@@ -810,10 +852,12 @@ export async function collect(
   try {
     abort();
     onPhase("opening");
-    await newConversation(page, p);
+    await newConversation(page, p, signal);
     abort();
     onPhase("mode");
     const mode = await configureMode(page, p, options.allowAutoSearch);
+    abort();
+    await checkAccess(page);
     onPhase("mode_ready", mode);
     const input = page.locator(selectors[p].input).first();
     await input.fill(question);
@@ -828,6 +872,7 @@ export async function collect(
         "selector",
       );
     await options.beforeSubmit?.();
+    await checkAccess(page);
     abort();
     onPhase("submitting");
     submitted = true;
@@ -854,7 +899,7 @@ export async function collect(
       onPhase("submitted");
       stable = text && text === previous ? stable + 1 : 0;
       previous = text;
-      // A platform completion toolbar is required; text stability alone is insufficient.
+      // Require the platform completion signal as well as stable text.
       const done = await isComplete(page, p);
       if (text && stable >= 3 && !generating && done) break;
       await page.waitForTimeout(2000);
@@ -913,6 +958,11 @@ export async function collect(
       ...mode,
     };
   } catch (e) {
+    abort();
+    if (!(e instanceof CollectorError) || e.kind === "mode" || e.kind === "selector") {
+      try { await checkAccess(page); }
+      catch (access) { if (access instanceof CollectorError) e = access; }
+    }
     if (e instanceof CollectorError) {
       e.submitted ||= submitted;
       throw e;
@@ -935,10 +985,7 @@ export async function recoverExisting(
   signal?: AbortSignal,
   timeoutMs = 300000,
 ): Promise<Capture> {
-  await page
-    .locator(selectors[p].input)
-    .first()
-    .waitFor({ state: "visible", timeout: 30000 });
+  await waitForChatInput(page, p, signal);
   await page.waitForTimeout(1500);
   await checkAccess(page);
   // Inputs can become visible before the SPA restores its conversation messages.
